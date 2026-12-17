@@ -12,11 +12,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Security
@@ -27,6 +30,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +53,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.local.UserSettings
+import com.example.ui.ApiKeyVerificationState
 import com.example.ui.theme.JarvisAmber
 import com.example.ui.theme.JarvisEmerald
 import com.example.voice.TtsStatus
@@ -60,10 +65,14 @@ fun SettingsScreen(
     ttsStatus: TtsStatus,
     isSpeechRecognizerAvailable: Boolean,
     hasApiKey: Boolean,
+    apiKeyVerification: ApiKeyVerificationState,
     onSaveApiKey: (String) -> Boolean,
+    onVerifyApiKey: () -> Unit,
     onClearApiKey: () -> Unit,
     onToggleDarkHud: (Boolean) -> Unit,
     onToggleAutoSpeak: (Boolean) -> Unit,
+    onToggleContinuousVoice: (Boolean) -> Unit,
+    onToggleLiveVoice: (Boolean) -> Unit,
     onSpeechRateChange: (Float) -> Unit,
     onToggleAskOnline: (Boolean) -> Unit,
     onToggleAskExternal: (Boolean) -> Unit,
@@ -194,7 +203,7 @@ fun SettingsScreen(
                     }
 
                     Text(
-                        text = "আপনার বিনামূল্যের Google AI Studio API Key এখানে পেস্ট করুন। এটি Android Keystore এনক্রিপশন দিয়ে নিরাপদভাবে শুধুমাত্র এই ফোনে সংরক্ষিত থাকে।",
+                        text = "আপনার বিনামূল্যের Google AI Studio API Key এখানে পেস্ট করুন। Save চাপলে Key-টি এনক্রিপ্টেড হয়ে সংরক্ষিত হবে এবং সরাসরি Gemini সার্ভারে যাচাই করা হবে।",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -242,7 +251,7 @@ fun SettingsScreen(
                                     showApiKeyText = false
                                 }
                             },
-                            enabled = apiKeyInput.isNotBlank(),
+                            enabled = apiKeyInput.isNotBlank() && apiKeyVerification !is ApiKeyVerificationState.Verifying,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("save_api_key_button")
@@ -251,6 +260,14 @@ fun SettingsScreen(
                         }
 
                         if (hasApiKey) {
+                            OutlinedButton(
+                                onClick = onVerifyApiKey,
+                                enabled = apiKeyVerification !is ApiKeyVerificationState.Verifying,
+                                modifier = Modifier.testTag("verify_api_key_button")
+                            ) {
+                                Text("যাচাই করুন")
+                            }
+
                             OutlinedButton(
                                 onClick = {
                                     apiKeyInput = ""
@@ -263,8 +280,92 @@ fun SettingsScreen(
                         }
                     }
 
+                    // Live Verification Feedback (never swallows errors!)
+                    when (apiKeyVerification) {
+                        ApiKeyVerificationState.Idle -> {
+                            if (settings.verifiedModelId.isNotBlank() && hasApiKey) {
+                                val liveTag = if (settings.verifiedLiveModelId.isNotBlank()) {
+                                    " | Live ভয়েস: ${settings.verifiedLiveModelId}"
+                                } else {
+                                    ""
+                                }
+                                Text(
+                                    text = "সক্রিয় ফ্রি মডেল: ${settings.verifiedModelId}$liveTag",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = JarvisEmerald
+                                )
+                            }
+                        }
+                        ApiKeyVerificationState.Verifying -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Gemini API Key এবং ফ্রি মডেল যাচাই করা হচ্ছে...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        is ApiKeyVerificationState.Success -> {
+                            Surface(
+                                color = JarvisEmerald.copy(alpha = 0.14f),
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = JarvisEmerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = apiKeyVerification.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                        is ApiKeyVerificationState.Error -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = apiKeyVerification.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Text(
-                        text = "মডেল নীতি: শুধুমাত্র বিনামূল্যের Gemini মডেল (gemini-4-hydrogen / gemini-3.5-flash-lite) ব্যবহৃত হয়।",
+                        text = "মডেল নীতি: শুধুমাত্র আপনার Key-তে থাকা বিনামূল্যের Gemini Flash মডেল স্বয়ংক্রিয়ভাবে নির্বাচিত হয়।",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -299,7 +400,19 @@ fun SettingsScreen(
                     Text(text = ttsSummary, style = MaterialTheme.typography.bodySmall)
 
                     SettingSwitchRow(
-                        title = "উত্তর স্বয়ংক্রিয়ভাবে বাংলায় পড়ে শোনান",
+                        title = "Gemini Live সরাসরি ভয়েস (কথা শুনেই কথায় উত্তর ও ইকো ক্যানসেলেশন)",
+                        checked = settings.liveVoiceMode,
+                        onCheckedChange = onToggleLiveVoice
+                    )
+
+                    SettingSwitchRow(
+                        title = "চলমান হ্যান্ডস-ফ্রি মাইক (নিজে বন্ধ না করা পর্যন্ত চলবে)",
+                        checked = settings.continuousVoiceMode,
+                        onCheckedChange = onToggleContinuousVoice
+                    )
+
+                    SettingSwitchRow(
+                        title = "উত্তর আসার সাথে সাথে বাংলায় পড়ে শোনান",
                         checked = settings.autoSpeakReplies,
                         onCheckedChange = onToggleAutoSpeak
                     )

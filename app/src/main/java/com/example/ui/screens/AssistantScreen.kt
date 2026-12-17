@@ -73,6 +73,7 @@ import com.example.ui.components.JarvisHudOrb
 import com.example.ui.components.MicRationaleDialog
 import com.example.ui.theme.JarvisCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.voice.LiveVoiceState
 import com.example.voice.TtsStatus
 import com.example.voice.VoiceInputState
 
@@ -80,12 +81,16 @@ import com.example.voice.VoiceInputState
 fun AssistantScreen(
     messages: List<ChatMessageEntity>,
     voiceState: VoiceInputState,
+    liveVoiceState: LiveVoiceState,
+    liveUserTranscript: String,
+    liveAssistantTranscript: String,
     ttsStatus: TtsStatus,
     isGenerating: Boolean,
+    streamingReplyText: String,
     assistantError: String?,
     hasApiKey: Boolean,
     onOpenSettings: () -> Unit,
-    onStartVoice: () -> Unit,
+    onStartOrInterruptVoice: () -> Unit,
     onStopVoice: () -> Unit,
     onClearVoiceError: () -> Unit,
     onSendMessage: (String) -> Unit,
@@ -108,23 +113,43 @@ fun AssistantScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            onStartVoice()
+            onStartOrInterruptVoice()
         } else {
             onShowMessage("মাইক্রোফোন অনুমতি দেওয়া হয়নি। নিচে বাংলায় টাইপ করে কথা বলতে পারেন।")
         }
     }
 
+    val isAnyMicListening = voiceState is VoiceInputState.Listening ||
+        liveVoiceState is LiveVoiceState.Listening ||
+        liveVoiceState is LiveVoiceState.Connecting ||
+        liveVoiceState is LiveVoiceState.Reconnecting
+    val isAnyAssistantSpeaking = ttsStatus is TtsStatus.Speaking ||
+        liveVoiceState is LiveVoiceState.Speaking
+
     fun handleOrbOrMicClick() {
         when {
-            voiceState is VoiceInputState.Listening -> onStopVoice()
-            ttsStatus is TtsStatus.Speaking -> onStopSpeaking()
+            // If mic/live session is listening or connecting, tapping stops the session
+            isAnyMicListening -> onStopVoice()
+            // If Jarvis is speaking or generating, tapping interrupts immediately (barge-in) and listens!
+            isAnyAssistantSpeaking || isGenerating || voiceState is VoiceInputState.PausedForReply -> {
+                val hasPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasPermission) {
+                    onStartOrInterruptVoice()
+                } else {
+                    onStopSpeaking()
+                    showMicRationale = true
+                }
+            }
             else -> {
                 val hasPermission = ContextCompat.checkSelfPermission(
                     context,
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
                 if (hasPermission) {
-                    onStartVoice()
+                    onStartOrInterruptVoice()
                 } else {
                     showMicRationale = true
                 }
@@ -132,9 +157,19 @@ fun AssistantScreen(
         }
     }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    LaunchedEffect(
+        messages.size,
+        streamingReplyText.length,
+        liveUserTranscript.length,
+        liveAssistantTranscript.length
+    ) {
+        if (messages.isNotEmpty() ||
+            streamingReplyText.isNotEmpty() ||
+            liveUserTranscript.isNotEmpty() ||
+            liveAssistantTranscript.isNotEmpty()
+        ) {
+            val targetIdx = messages.size
+            listState.animateScrollToItem(targetIdx.coerceAtLeast(0))
         }
     }
 
@@ -195,7 +230,6 @@ fun AssistantScreen(
                 .widthIn(max = 840.dp)
                 .padding(horizontal = 16.dp)
         ) {
-            // Top HUD status
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -211,7 +245,7 @@ fun AssistantScreen(
                     )
                     val ttsLabel = when (ttsStatus) {
                         is TtsStatus.Ready -> "TTS: ${ttsStatus.localeLabel}"
-                        is TtsStatus.Speaking -> "TTS: সক্রিয়"
+                        is TtsStatus.Speaking -> "TTS: সক্রিয় (ট্যাপ করলে থামবে)"
                         is TtsStatus.Initializing -> "TTS: চালু হচ্ছে..."
                         is TtsStatus.Error -> "TTS: ত্রুটি"
                     }
@@ -268,6 +302,7 @@ fun AssistantScreen(
 
             val ttsWarning = (ttsStatus as? TtsStatus.Ready)?.warningMessage
             val activeError = assistantError
+                ?: (liveVoiceState as? LiveVoiceState.Error)?.message
                 ?: (voiceState as? VoiceInputState.Error)?.message
                 ?: (ttsStatus as? TtsStatus.Error)?.message
                 ?: ttsWarning
@@ -314,7 +349,6 @@ fun AssistantScreen(
                 }
             }
 
-            // JARVIS Core Orb
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -323,19 +357,23 @@ fun AssistantScreen(
             ) {
                 JarvisHudOrb(
                     voiceState = voiceState,
+                    liveVoiceState = liveVoiceState,
                     ttsStatus = ttsStatus,
                     isGenerating = isGenerating,
                     onOrbClick = ::handleOrbOrMicClick
                 )
             }
 
-            // Conversation History
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                if (messages.isEmpty()) {
+                if (messages.isEmpty() &&
+                    streamingReplyText.isBlank() &&
+                    liveUserTranscript.isBlank() &&
+                    liveAssistantTranscript.isBlank()
+                ) {
                     EmptyAssistantView(onQuickPrompt = onSendMessage)
                 } else {
                     LazyColumn(
@@ -357,7 +395,70 @@ fun AssistantScreen(
                                 }
                             )
                         }
-                        if (isGenerating) {
+
+                        if (liveUserTranscript.isNotBlank()) {
+                            item(key = "live_user_bubble") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    Card(
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                                        ),
+                                        shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
+                                        modifier = Modifier.widthIn(max = 560.dp)
+                                    ) {
+                                        Column(modifier = Modifier.padding(14.dp)) {
+                                            Text(
+                                                text = "আপনি • লাইভ",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Text(
+                                                text = liveUserTranscript,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        val liveTextToShow = liveAssistantTranscript.ifBlank { streamingReplyText }
+                        if (liveTextToShow.isNotBlank()) {
+                            item(key = "streaming_bubble") {
+                                Card(
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                                    ),
+                                    border = BorderStroke(1.dp, JarvisCyan.copy(alpha = 0.55f)),
+                                    shape = RoundedCornerShape(
+                                        topStart = 18.dp,
+                                        topEnd = 18.dp,
+                                        bottomStart = 4.dp,
+                                        bottomEnd = 18.dp
+                                    ),
+                                    modifier = Modifier.widthIn(max = 560.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(14.dp)) {
+                                        Text(
+                                            text = "J.A.R.V.I.S • লাইভ উত্তর",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = JarvisCyan
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = liveTextToShow,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                            }
+                        } else if (isGenerating) {
                             item(key = "loading_indicator") {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -369,7 +470,7 @@ fun AssistantScreen(
                                         strokeWidth = 2.dp
                                     )
                                     Text(
-                                        text = "জার্ভিস উত্তর প্রস্তুত করছে...",
+                                        text = "জার্ভিস Gemini থেকে উত্তর আনছে...",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = JarvisCyan
                                     )
@@ -380,7 +481,6 @@ fun AssistantScreen(
                 }
             }
 
-            // Input Dock
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -411,7 +511,7 @@ fun AssistantScreen(
                 Surface(
                     onClick = ::handleOrbOrMicClick,
                     shape = RoundedCornerShape(16.dp),
-                    color = if (voiceState is VoiceInputState.Listening) {
+                    color = if (isAnyMicListening) {
                         MaterialTheme.colorScheme.errorContainer
                     } else {
                         MaterialTheme.colorScheme.primaryContainer
@@ -423,13 +523,13 @@ fun AssistantScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (voiceState is VoiceInputState.Listening) {
+                            imageVector = if (isAnyMicListening) {
                                 Icons.Rounded.Stop
                             } else {
                                 Icons.Rounded.Mic
                             },
                             contentDescription = "বাংলা ভয়েস ইনপুট",
-                            tint = if (voiceState is VoiceInputState.Listening) {
+                            tint = if (isAnyMicListening) {
                                 MaterialTheme.colorScheme.onErrorContainer
                             } else {
                                 MaterialTheme.colorScheme.onPrimaryContainer
@@ -471,7 +571,7 @@ fun AssistantScreen(
 @Composable
 private fun EmptyAssistantView(onQuickPrompt: (String) -> Unit) {
     val starters = listOf(
-        "হ্যালো জার্ভিস, কেমন আছো?",
+        "আজকের আবহাওয়া ও কোডিং টিপস বলো",
         "কোটলিন করুটিন সহজ বাংলায় বোঝাও",
         "জেটপ্যাক কম্পোজ স্টেট কীভাবে কাজ করে?"
     )

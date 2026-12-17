@@ -17,8 +17,18 @@ import javax.crypto.spec.GCMParameterSpec
 class SecureKeyStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private val _hasApiKey = MutableStateFlow(readEncryptedBlob() != null)
+    private val _hasApiKey = MutableStateFlow(false)
     val hasApiKey: StateFlow<Boolean> = _hasApiKey.asStateFlow()
+
+    init {
+        // Only report hasApiKey = true if the encrypted key can actually be decrypted!
+        val check = getApiKeyResult()
+        if (check.isFailure && readEncryptedBlob() != null) {
+            clearApiKey()
+        } else {
+            _hasApiKey.value = check.isSuccess
+        }
+    }
 
     fun saveApiKey(rawKey: String): Result<Unit> {
         val trimmed = rawKey.trim()
@@ -35,24 +45,44 @@ class SecureKeyStore(context: Context) {
             val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
             val cipherB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
 
-            prefs.edit()
+            val saved = prefs.edit()
                 .putString(KEY_IV, ivB64)
                 .putString(KEY_CIPHER, cipherB64)
                 .commit()
+
+            if (!saved) {
+                error("লোকাল স্টোরেজে Key লেখা যায়নি।")
+            }
+
+            // Verify round-trip read immediately so we never report false success
+            val roundTrip = getApiKeyResult().getOrThrow()
+            if (roundTrip != trimmed) {
+                error("সংরক্ষিত Key যাচাই করা যায়নি।")
+            }
             _hasApiKey.value = true
         }
     }
 
-    fun getApiKey(): String? {
-        val (ivB64, cipherB64) = readEncryptedBlob() ?: return null
+    fun getApiKeyResult(): Result<String> {
+        val (ivB64, cipherB64) = readEncryptedBlob()
+            ?: return Result.failure(IllegalStateException("Settings-এ API Key দিন।"))
+
         return runCatching {
             val iv = Base64.decode(ivB64, Base64.NO_WRAP)
             val encrypted = Base64.decode(cipherB64, Base64.NO_WRAP)
             val secretKey = getOrCreateSecretKey()
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LENGTH, iv))
-            String(cipher.doFinal(encrypted), StandardCharsets.UTF_8).trim().ifEmpty { null }
-        }.getOrNull()
+            val plain = String(cipher.doFinal(encrypted), StandardCharsets.UTF_8).trim()
+            if (plain.isEmpty()) {
+                error("সংরক্ষিত API Key খালি পাওয়া গেছে। Settings-এ আবার দিন।")
+            }
+            plain
+        }.recoverCatching { err ->
+            throw IllegalStateException(
+                "সংরক্ষিত API Key পড়া যায়নি (${err.javaClass.simpleName})। Settings-এ আবার সেভ করুন।"
+            )
+        }
     }
 
     fun clearApiKey() {

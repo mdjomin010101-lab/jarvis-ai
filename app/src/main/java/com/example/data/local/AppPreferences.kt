@@ -8,9 +8,14 @@ import kotlinx.coroutines.flow.asStateFlow
 data class UserSettings(
     val darkHudTheme: Boolean = true,
     val autoSpeakReplies: Boolean = true,
+    val continuousVoiceMode: Boolean = true,
+    val liveVoiceMode: Boolean = true,
     val speechRate: Float = 1.0f,
     val askBeforeOnlineSearch: Boolean = true,
-    val askBeforeExternalApp: Boolean = true
+    val askBeforeExternalApp: Boolean = true,
+    val verifiedModelId: String = "",
+    val verifiedLiveModelId: String = "",
+    val hasShownWelcome: Boolean = false
 )
 
 class AppPreferences(context: Context) {
@@ -22,9 +27,14 @@ class AppPreferences(context: Context) {
     private fun load(): UserSettings = UserSettings(
         darkHudTheme = prefs.getBoolean(KEY_DARK_HUD, true),
         autoSpeakReplies = prefs.getBoolean(KEY_AUTO_SPEAK, true),
+        continuousVoiceMode = prefs.getBoolean(KEY_CONTINUOUS_VOICE, true),
+        liveVoiceMode = prefs.getBoolean(KEY_LIVE_VOICE_MODE, true),
         speechRate = prefs.getFloat(KEY_SPEECH_RATE, 1.0f),
         askBeforeOnlineSearch = prefs.getBoolean(KEY_ASK_ONLINE, true),
-        askBeforeExternalApp = prefs.getBoolean(KEY_ASK_EXTERNAL, true)
+        askBeforeExternalApp = prefs.getBoolean(KEY_ASK_EXTERNAL, true),
+        verifiedModelId = prefs.getString(KEY_VERIFIED_MODEL, "").orEmpty(),
+        verifiedLiveModelId = prefs.getString(KEY_VERIFIED_LIVE_MODEL, "").orEmpty(),
+        hasShownWelcome = prefs.getBoolean(KEY_HAS_SHOWN_WELCOME, false)
     )
 
     fun setDarkHudTheme(enabled: Boolean) {
@@ -35,6 +45,16 @@ class AppPreferences(context: Context) {
     fun setAutoSpeakReplies(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_SPEAK, enabled).apply()
         _settings.value = _settings.value.copy(autoSpeakReplies = enabled)
+    }
+
+    fun setContinuousVoiceMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CONTINUOUS_VOICE, enabled).apply()
+        _settings.value = _settings.value.copy(continuousVoiceMode = enabled)
+    }
+
+    fun setLiveVoiceMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LIVE_VOICE_MODE, enabled).apply()
+        _settings.value = _settings.value.copy(liveVoiceMode = enabled)
     }
 
     fun setSpeechRate(rate: Float) {
@@ -53,11 +73,31 @@ class AppPreferences(context: Context) {
         _settings.value = _settings.value.copy(askBeforeExternalApp = enabled)
     }
 
+    fun setVerifiedModelId(modelId: String) {
+        prefs.edit().putString(KEY_VERIFIED_MODEL, modelId.trim()).apply()
+        _settings.value = _settings.value.copy(verifiedModelId = modelId.trim())
+    }
+
+    fun setVerifiedLiveModelId(modelId: String) {
+        prefs.edit().putString(KEY_VERIFIED_LIVE_MODEL, modelId.trim()).apply()
+        _settings.value = _settings.value.copy(verifiedLiveModelId = modelId.trim())
+    }
+
+    fun markWelcomeShown() {
+        prefs.edit().putBoolean(KEY_HAS_SHOWN_WELCOME, true).apply()
+        _settings.value = _settings.value.copy(hasShownWelcome = true)
+    }
+
     companion object {
         private const val KEY_DARK_HUD = "dark_hud"
         private const val KEY_AUTO_SPEAK = "auto_speak"
+        private const val KEY_CONTINUOUS_VOICE = "continuous_voice"
+        private const val KEY_LIVE_VOICE_MODE = "live_voice_mode"
         private const val KEY_SPEECH_RATE = "speech_rate"
         private const val KEY_ASK_ONLINE = "ask_online"
         private const val KEY_ASK_EXTERNAL = "ask_external"
+        private const val KEY_VERIFIED_MODEL = "verified_model_id"
+        private const val KEY_VERIFIED_LIVE_MODEL = "verified_live_model_id"
+        private const val KEY_HAS_SHOWN_WELCOME = "has_shown_welcome"
     }
 }

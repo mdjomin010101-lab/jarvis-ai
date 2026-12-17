@@ -49,20 +49,33 @@ import androidx.compose.ui.unit.dp
 import com.example.ui.theme.JarvisAmber
 import com.example.ui.theme.JarvisCyan
 import com.example.ui.theme.JarvisElectricBlue
+import com.example.voice.LiveVoiceState
 import com.example.voice.TtsStatus
 import com.example.voice.VoiceInputState
 
 @Composable
 fun JarvisHudOrb(
     voiceState: VoiceInputState,
+    liveVoiceState: LiveVoiceState,
     ttsStatus: TtsStatus,
     isGenerating: Boolean,
     onOrbClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isListening = voiceState is VoiceInputState.Listening
-    val isSpeaking = ttsStatus is TtsStatus.Speaking
-    val rms = (voiceState as? VoiceInputState.Listening)?.rmsDb ?: 0f
+    val isLiveConnecting = liveVoiceState is LiveVoiceState.Connecting || liveVoiceState is LiveVoiceState.Reconnecting
+    val isLiveListening = liveVoiceState is LiveVoiceState.Listening
+    val isLiveSpeaking = liveVoiceState is LiveVoiceState.Speaking
+    val isClassicListening = voiceState is VoiceInputState.Listening
+    val isPausedForReply = voiceState is VoiceInputState.PausedForReply
+    val isClassicSpeaking = ttsStatus is TtsStatus.Speaking
+
+    val isListening = isLiveListening || isClassicListening
+    val isSpeaking = isLiveSpeaking || isClassicSpeaking
+    val rms = when {
+        liveVoiceState is LiveVoiceState.Listening -> liveVoiceState.rmsDb
+        voiceState is VoiceInputState.Listening -> voiceState.rmsDb
+        else -> 0f
+    }
 
     val infiniteTransition = rememberInfiniteTransition(label = "jarvis_hud_rings")
     val outerAngle by infiniteTransition.animateFloat(
@@ -70,7 +83,7 @@ fun JarvisHudOrb(
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (isListening || isGenerating) 4500 else 12000,
+                durationMillis = if (isListening || isGenerating || isLiveConnecting) 4500 else 12000,
                 easing = LinearEasing
             )
         ),
@@ -105,23 +118,34 @@ fun JarvisHudOrb(
 
     val primaryGlow = when {
         isListening -> JarvisCyan
-        isGenerating -> JarvisAmber
+        isGenerating || isLiveConnecting -> JarvisAmber
         isSpeaking -> JarvisElectricBlue
+        isPausedForReply -> JarvisElectricBlue
         else -> MaterialTheme.colorScheme.primary
     }
 
     val statusTitle = when {
-        isListening -> "শুনছি... বাংলায় বলুন"
-        isGenerating -> "চিন্তা করছি..."
-        isSpeaking -> "জার্ভিস বলছে..."
+        liveVoiceState is LiveVoiceState.Connecting -> "লাইভ ভয়েস সংযোগ হচ্ছে..."
+        liveVoiceState is LiveVoiceState.Reconnecting -> "নতুন সেশন পুনঃসংযোগ হচ্ছে..."
+        isLiveSpeaking -> "জার্ভিস বলছে • থামাতে ট্যাপ করুন"
+        isLiveListening -> if (liveVoiceState.aecEnabled) "লাইভ কথা (AEC চালু) • বাংলায় বলুন" else "লাইভ কথা • বাংলায় বলুন"
+        isClassicListening -> if (voiceState.isContinuous) "চলমান মাইক • বাংলায় বলুন" else "শুনছি... বাংলায় বলুন"
+        isClassicSpeaking -> "জার্ভিস বলছে... (থামাতে ট্যাপ করুন)"
+        isGenerating -> "উত্তর আসছে... (থামাতে ট্যাপ করুন)"
+        isPausedForReply -> "উত্তর প্রস্তুত হচ্ছে..."
         else -> "প্রস্তুত • কথা বলতে ট্যাপ করুন"
     }
 
     val statusCode = when {
-        isListening -> "RX // VOICE CAPTURE ACTIVE"
-        isGenerating -> "CORE // SYNTHESIZING"
-        isSpeaking -> "TX // BANGLA VOICE OUTPUT"
-        else -> "SYS // JARVIS BN-HUD STANDBY"
+        liveVoiceState is LiveVoiceState.Connecting -> "LIVE // CONNECTING BIDI STREAM"
+        liveVoiceState is LiveVoiceState.Reconnecting -> "LIVE // SEAMLESS RESUME"
+        isLiveSpeaking -> "LIVE TX // MIC MUTED • TAP TO INTERRUPT"
+        isLiveListening -> "LIVE RX // DIRECT VOICE ACTIVE"
+        isClassicListening -> "RX // CONTINUOUS VOICE ACTIVE"
+        isGenerating -> "CORE // STREAMING GEMINI"
+        isClassicSpeaking -> "TX // VOICE REPLY (TAP TO INTERRUPT)"
+        isPausedForReply -> "SYNC // MIC MUTED DURING REPLY"
+        else -> "SYS // JARVIS LIVE READY"
     }
 
     Column(
@@ -141,7 +165,6 @@ fun JarvisHudOrb(
                 val center = Offset(size.width / 2f, size.height / 2f)
                 val maxR = size.minDimension / 2f - 8f
 
-                // Radial HUD glow
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
@@ -156,7 +179,6 @@ fun JarvisHudOrb(
                     center = center
                 )
 
-                // Outer segmented telemetry ring
                 rotate(degrees = outerAngle, pivot = center) {
                     val ringRadius = maxR * 0.94f
                     val arcSize = Size(ringRadius * 2, ringRadius * 2)
@@ -175,7 +197,6 @@ fun JarvisHudOrb(
                     }
                 }
 
-                // Middle counter-rotating dashed arc
                 rotate(degrees = innerAngle, pivot = center) {
                     val midRadius = maxR * 0.75f * (if (isListening) pulse else 1f)
                     val arcSize = Size(midRadius * 2, midRadius * 2)
@@ -193,7 +214,6 @@ fun JarvisHudOrb(
                     }
                 }
 
-                // Inner glowing ring
                 val coreRadius = maxR * 0.52f * dynamicScale
                 drawCircle(
                     color = primaryGlow.copy(alpha = 0.85f),
@@ -203,7 +223,6 @@ fun JarvisHudOrb(
                 )
             }
 
-            // Center interactive core button visual
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -259,13 +278,20 @@ fun JarvisHudOrb(
             color = MaterialTheme.colorScheme.onBackground
         )
 
-        val partial = (voiceState as? VoiceInputState.Listening)?.partialText.orEmpty()
+        val partial = when {
+            liveVoiceState is LiveVoiceState.Listening && liveVoiceState.partialUserText.isNotBlank() ->
+                liveVoiceState.partialUserText
+            liveVoiceState is LiveVoiceState.Speaking && liveVoiceState.partialAssistantText.isNotBlank() ->
+                liveVoiceState.partialAssistantText
+            voiceState is VoiceInputState.Listening -> voiceState.partialText
+            else -> ""
+        }
         if (partial.isNotBlank()) {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "“$partial”",
                 style = MaterialTheme.typography.bodyMedium,
-                color = JarvisCyan
+                color = if (liveVoiceState is LiveVoiceState.Speaking) JarvisElectricBlue else JarvisCyan
             )
         }
     }

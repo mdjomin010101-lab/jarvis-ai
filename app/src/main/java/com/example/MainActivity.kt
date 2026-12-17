@@ -92,10 +92,15 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
 
     val settings by viewModel.userSettings.collectAsStateWithLifecycle()
     val hasApiKey by viewModel.hasApiKey.collectAsStateWithLifecycle()
+    val apiKeyVerification by viewModel.apiKeyVerification.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceInputState.collectAsStateWithLifecycle()
+    val liveVoiceState by viewModel.liveVoiceState.collectAsStateWithLifecycle()
+    val liveUserTranscript by viewModel.liveUserTranscript.collectAsStateWithLifecycle()
+    val liveAssistantTranscript by viewModel.liveAssistantTranscript.collectAsStateWithLifecycle()
     val ttsStatus by viewModel.ttsStatus.collectAsStateWithLifecycle()
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
+    val streamingReplyText by viewModel.streamingReplyText.collectAsStateWithLifecycle()
     val assistantError by viewModel.assistantError.collectAsStateWithLifecycle()
 
     val vaultQuery by viewModel.vaultSearchQuery.collectAsStateWithLifecycle()
@@ -265,12 +270,16 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                         AssistantScreen(
                             messages = messages,
                             voiceState = voiceState,
+                            liveVoiceState = liveVoiceState,
+                            liveUserTranscript = liveUserTranscript,
+                            liveAssistantTranscript = liveAssistantTranscript,
                             ttsStatus = ttsStatus,
                             isGenerating = isGenerating,
+                            streamingReplyText = streamingReplyText,
                             assistantError = assistantError,
                             hasApiKey = hasApiKey,
                             onOpenSettings = { navigateTo(ROUTE_SETTINGS) },
-                            onStartVoice = { viewModel.startBanglaVoiceInput() },
+                            onStartOrInterruptVoice = { viewModel.startOrInterruptVoiceSession() },
                             onStopVoice = { viewModel.stopBanglaVoiceInput() },
                             onClearVoiceError = { viewModel.clearVoiceError() },
                             onSendMessage = { viewModel.sendUserMessage(it) },
@@ -321,10 +330,14 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             ttsStatus = ttsStatus,
                             isSpeechRecognizerAvailable = viewModel.voiceInputManager.isAvailable(),
                             hasApiKey = hasApiKey,
-                            onSaveApiKey = { viewModel.saveGeminiApiKey(it) },
+                            apiKeyVerification = apiKeyVerification,
+                            onSaveApiKey = { viewModel.saveAndVerifyGeminiApiKey(it) },
+                            onVerifyApiKey = { viewModel.verifyGeminiApiKey() },
                             onClearApiKey = { viewModel.clearGeminiApiKey() },
                             onToggleDarkHud = { viewModel.setDarkHudTheme(it) },
                             onToggleAutoSpeak = { viewModel.setAutoSpeakReplies(it) },
+                            onToggleContinuousVoice = { viewModel.setContinuousVoiceMode(it) },
+                            onToggleLiveVoice = { viewModel.setLiveVoiceMode(it) },
                             onSpeechRateChange = { viewModel.setSpeechRate(it) },
                             onToggleAskOnline = { viewModel.setAskBeforeOnlineSearch(it) },
                             onToggleAskExternal = { viewModel.setAskBeforeExternalApp(it) },

@@ -1,9 +1,13 @@
 package com.example.data.ai
 
+import com.example.data.local.AppPreferences
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.KnowledgeNoteEntity
 import com.example.data.local.SecureKeyStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -19,165 +23,309 @@ import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 class GeminiDirectAiRepository(
-    private val secureKeyStore: SecureKeyStore
+    private val secureKeyStore: SecureKeyStore,
+    private val preferences: AppPreferences
 ) : AiRepository {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    // Free-tier Gemini models only (no billing/paid tier models)
-    private data class FreeModelSpec(val modelId: String, val thinkingLevel: String)
-
-    private val freeModels = listOf(
-        FreeModelSpec("gemini-4-hydrogen", "LOW"),
-        FreeModelSpec("gemini-3.5-flash-lite", "MINIMAL"),
-        FreeModelSpec("gemini-3.8-flash", "LOW")
+    // Priority order of known free-tier Flash models (never paid-only models like Pro/Argon/Ultra)
+    private val preferredFreeFlashModels = listOf(
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-2.0-flash"
     )
 
-    override suspend fun generateBanglaReply(
+    private val preferredFreeLiveModels = listOf(
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+        "gemini-2.5-flash-native-audio-preview-09-2025",
+        "gemini-2.5-flash-native-audio-latest",
+        "gemini-live-2.5-flash-preview",
+        "gemini-2.0-flash-live-001",
+        "gemini-2.0-flash-exp"
+    )
+
+    override suspend fun verifyApiKeyAndDiscoverModels(): Result<ApiVerificationResult> =
+        withContext(Dispatchers.IO) {
+            val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
+                return@withContext Result.failure(err)
+            }
+
+            val request = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+                .header("x-goog-api-key", apiKey)
+                .get()
+                .build()
+
+            try {
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val msg = mapHttpErrorToBangla(response.code, body, "models-list")
+                        return@withContext Result.failure(IOException(msg))
+                    }
+
+                    val discovered = parseAvailableFreeModels(body)
+                    if (discovered.textModels.isEmpty() && discovered.liveModels.isEmpty()) {
+                        return@withContext Result.failure(
+                            IOException("API Key সঠিক, কিন্তু এই Key-তে কোনো ফ্রি Gemini Flash মডেল পাওয়া যায়নি।")
+                        )
+                    }
+
+                    val chosenText = if (discovered.textModels.isNotEmpty()) {
+                        pickBestModel(discovered.textModels, preferredFreeFlashModels)
+                    } else {
+                        preferredFreeFlashModels.first()
+                    }
+                    preferences.setVerifiedModelId(chosenText)
+
+                    val chosenLive = if (discovered.liveModels.isNotEmpty()) {
+                        pickBestModel(discovered.liveModels, preferredFreeLiveModels)
+                    } else {
+                        ""
+                    }
+                    preferences.setVerifiedLiveModelId(chosenLive)
+
+                    val liveLabel = if (chosenLive.isNotBlank()) " | Live ভয়েস: $chosenLive" else " | Live ভয়েস: পাওয়া যায়নি (TTS চালু থাকবে)"
+                    Result.success(
+                        ApiVerificationResult(
+                            verifiedModelId = chosenText,
+                            availableFreeModels = discovered.textModels,
+                            verifiedLiveModelId = chosenLive.ifBlank { null },
+                            availableLiveModels = discovered.liveModels,
+                            message = "API Key সঠিকভাবে কাজ করছে! ফ্রি মডেল: $chosenText$liveLabel"
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Result.failure(IOException(sanitizeKeyFromMessage(mapNetworkExceptionToBangla(e))))
+            }
+        }
+
+    override fun streamBanglaReply(
         userQuery: String,
         history: List<ChatMessageEntity>,
         matchedNotes: List<KnowledgeNoteEntity>
-    ): Result<AiReply> = withContext(Dispatchers.IO) {
-        val apiKey = secureKeyStore.getApiKey()
-        if (apiKey.isNullOrBlank()) {
-            return@withContext Result.failure(
-                IllegalStateException("Settings-এ API Key দিন।")
-            )
+    ): Flow<AiStreamEvent> = flow {
+        val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
+            emit(AiStreamEvent.Error(err.message ?: "Settings-এ API Key দিন।"))
+            return@flow
         }
 
-        val payload = buildRequestJson(userQuery, history, matchedNotes)
-        var lastErrorMessage = "Gemini থেকে উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন।"
+        // If we haven't verified which free model exists on this key yet, discover it automatically!
+        var activeModel = preferences.settings.value.verifiedModelId
+        if (activeModel.isBlank()) {
+            val discovery = verifyApiKeyAndDiscoverModels()
+            if (discovery.isSuccess) {
+                activeModel = discovery.getOrThrow().verifiedModelId
+            } else {
+                val discoveryErr = discovery.exceptionOrNull()?.message
+                // If discovery failed due to auth/network, emit immediately instead of guessing!
+                if (!discoveryErr.isNullOrBlank()) {
+                    emit(AiStreamEvent.Error(discoveryErr))
+                    return@flow
+                }
+                activeModel = preferredFreeFlashModels.first()
+            }
+        }
 
-        for ((index, spec) in freeModels.withIndex()) {
-            val attempt = callModel(apiKey, spec, payload)
-            if (attempt.isSuccess) {
-                val rawText = attempt.getOrThrow()
-                val (cleanBangla, code) = splitBanglaAndCode(rawText)
-                return@withContext Result.success(
-                    AiReply(
-                        banglaText = cleanBangla,
-                        kotlinCode = code,
-                        usedNotes = matchedNotes,
-                        modelUsed = spec.modelId
+        val candidates = (listOf(activeModel) + preferredFreeFlashModels).distinct()
+        val basePayload = buildRequestJson(userQuery, history, matchedNotes)
+        var lastError = "Gemini থেকে উত্তর পাওয়া যায়নি।"
+
+        for ((index, modelId) in candidates.withIndex()) {
+            val attemptResult = streamSingleModel(
+                apiKey = apiKey,
+                modelId = modelId,
+                basePayload = basePayload,
+                onDelta = { delta, accumulated ->
+                    emit(AiStreamEvent.TextDelta(delta, accumulated))
+                }
+            )
+
+            if (attemptResult.isSuccess) {
+                val fullRaw = attemptResult.getOrThrow()
+                if (modelId != preferences.settings.value.verifiedModelId) {
+                    preferences.setVerifiedModelId(modelId)
+                }
+                val (cleanBangla, code) = splitBanglaAndCode(fullRaw)
+                emit(
+                    AiStreamEvent.Completed(
+                        AiReply(
+                            banglaText = cleanBangla,
+                            kotlinCode = code,
+                            usedNotes = matchedNotes,
+                            modelUsed = modelId
+                        )
                     )
                 )
+                return@flow
             }
 
-            val err = attempt.exceptionOrNull()
+            val err = attemptResult.exceptionOrNull()
             if (err is NonRetryableGeminiException) {
-                return@withContext Result.failure(IOException(err.userBanglaMessage))
+                emit(AiStreamEvent.Error(err.userBanglaMessage))
+                return@flow
             }
-            lastErrorMessage = err?.message ?: lastErrorMessage
-            // Try next free-tier fallback model if available
-            if (index == freeModels.lastIndex) {
-                return@withContext Result.failure(IOException(lastErrorMessage))
+            lastError = err?.message ?: lastError
+            if (index == candidates.lastIndex) {
+                emit(AiStreamEvent.Error(lastError))
+                return@flow
             }
         }
+    }.flowOn(Dispatchers.IO)
 
-        Result.failure(IOException(lastErrorMessage))
-    }
-
-    private fun callModel(
+    private suspend fun streamSingleModel(
         apiKey: String,
-        spec: FreeModelSpec,
-        basePayload: JSONObject
+        modelId: String,
+        basePayload: JSONObject,
+        onDelta: suspend (delta: String, accumulated: String) -> Unit
     ): Result<String> {
         val bodyJson = JSONObject(basePayload.toString()).apply {
             val genConfig = optJSONObject("generationConfig") ?: JSONObject()
-            genConfig.put(
-                "thinkingConfig",
-                JSONObject().put("thinkingLevel", spec.thinkingLevel)
-            )
+            applySafeThinkingConfig(modelId, genConfig)
             put("generationConfig", genConfig)
         }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/${spec.modelId}:generateContent"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:streamGenerateContent?alt=sse"
         val request = Request.Builder()
             .url(url)
             .header("x-goog-api-key", apiKey)
             .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
             .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
         return try {
             client.newCall(request).execute().use { response ->
-                val responseBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val apiErr = parseApiErrorMessage(responseBody)
-                    val lowerErr = apiErr.lowercase()
-
-                    return when (response.code) {
-                        400 -> {
-                            if ("api_key_invalid" in lowerErr || "api key not valid" in lowerErr || "invalid" in lowerErr && "key" in lowerErr) {
-                                Result.failure(
-                                    NonRetryableGeminiException(
-                                        "আপনার Gemini API Key সঠিক নয়। Settings-এ গিয়ে সঠিক Key দিন।"
-                                    )
-                                )
-                            } else {
-                                Result.failure(
-                                    NonRetryableGeminiException(
-                                        "অনুরোধটি Gemini গ্রহণ করতে পারেনি। অনুগ্রহ করে প্রশ্নটি সহজভাবে লিখে আবার চেষ্টা করুন।"
-                                    )
-                                )
-                            }
-                        }
-                        401, 403 -> Result.failure(
-                            NonRetryableGeminiException(
-                                "আপনার Gemini API Key ভুল বা অনুমতি নেই। Settings-এ গিয়ে Key যাচাই করুন।"
-                            )
-                        )
-                        404 -> Result.failure(
-                            IOException("বিনামূল্যের মডেল (${spec.modelId}) পাওয়া যায়নি।")
-                        )
-                        429 -> Result.failure(
-                            IOException("বিনামূল্যের Gemini API ব্যবহারের সীমা আপাতত শেষ হয়েছে। একটু পর আবার চেষ্টা করুন।")
-                        )
-                        500, 502, 503, 504 -> Result.failure(
-                            IOException("Gemini সার্ভার এখন ব্যস্ত আছে। কিছুক্ষণ পর আবার চেষ্টা করুন।")
-                        )
-                        else -> Result.failure(
-                            IOException("Gemini API ত্রুটি (${response.code}): আবার চেষ্টা করুন।")
-                        )
+                    val errBody = response.body?.string().orEmpty()
+                    val banglaErr = mapHttpErrorToBangla(response.code, errBody, modelId)
+                    return if (response.code in listOf(400, 401, 403)) {
+                        Result.failure(NonRetryableGeminiException(banglaErr))
+                    } else {
+                        Result.failure(IOException(banglaErr))
                     }
                 }
 
-                val extracted = extractResponseText(responseBody)
-                if (extracted.isNullOrBlank()) {
+                val source = response.body?.source()
+                    ?: return Result.failure(IOException("Gemini থেকে খালি স্ট্রিম পাওয়া গেছে।"))
+
+                val accumulated = StringBuilder()
+                while (!source.exhausted()) {
+                    val line = source.readUtf8Line() ?: break
+                    if (!line.startsWith("data:")) continue
+                    val jsonPayload = line.removePrefix("data:").trim()
+                    if (jsonPayload.isEmpty() || jsonPayload == "[DONE]") continue
+
+                    val chunkText = extractResponseText(jsonPayload)
+                    if (!chunkText.isNullOrEmpty()) {
+                        accumulated.append(chunkText)
+                        onDelta(chunkText, accumulated.toString())
+                    }
+                }
+
+                val finalStr = accumulated.toString().trim()
+                if (finalStr.isEmpty()) {
                     Result.failure(
                         NonRetryableGeminiException(
                             "নিরাপত্তা নীতি বা অস্পষ্ট অনুরোধের কারণে কোনো উত্তর পাওয়া যায়নি। অন্যভাবে জিজ্ঞাসা করুন।"
                         )
                     )
                 } else {
-                    Result.success(extracted)
+                    Result.success(finalStr)
                 }
             }
-        } catch (e: UnknownHostException) {
-            Result.failure(
-                NonRetryableGeminiException("ইন্টারনেট সংযোগ নেই। Wi-Fi বা মোবাইল ডেটা চালু করে আবার চেষ্টা করুন।")
-            )
-        } catch (e: ConnectException) {
-            Result.failure(
-                NonRetryableGeminiException("ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। নেটওয়ার্ক পরীক্ষা করে আবার চেষ্টা করুন।")
-            )
-        } catch (e: NoRouteToHostException) {
-            Result.failure(
-                NonRetryableGeminiException("ইন্টারনেট সংযোগ নেই। নেটওয়ার্ক চালু করে চেষ্টা করুন।")
-            )
-        } catch (e: SocketTimeoutException) {
-            Result.failure(
-                IOException("উত্তর আসতে বেশি সময় লাগছে। ইন্টারনেট গতি পরীক্ষা করে আবার চেষ্টা করুন।")
-            )
         } catch (e: Exception) {
-            Result.failure(
-                IOException("নেটওয়ার্ক সমস্যার কারণে Gemini-এর সাথে যোগাযোগ করা যায়নি।")
-            )
+            if (e is UnknownHostException || e is ConnectException || e is NoRouteToHostException) {
+                Result.failure(NonRetryableGeminiException(mapNetworkExceptionToBangla(e)))
+            } else {
+                Result.failure(IOException(sanitizeKeyFromMessage(mapNetworkExceptionToBangla(e))))
+            }
         }
+    }
+
+    private fun applySafeThinkingConfig(modelId: String, genConfig: JSONObject) {
+        val lower = modelId.lowercase()
+        when {
+            lower.startsWith("gemini-3") || lower.startsWith("gemini-4") -> {
+                val level = if ("lite" in lower) "MINIMAL" else "LOW"
+                genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", level))
+            }
+            lower.startsWith("gemini-2.5") -> {
+                genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+            // gemini-2.0 and others: do not attach thinkingConfig so we never trigger HTTP 400
+        }
+    }
+
+    private data class DiscoveredFreeModels(
+        val textModels: List<String>,
+        val liveModels: List<String>
+    )
+
+    private fun parseAvailableFreeModels(rawJson: String): DiscoveredFreeModels {
+        val root = JSONObject(rawJson)
+        val models = root.optJSONArray("models") ?: return DiscoveredFreeModels(emptyList(), emptyList())
+        val textList = mutableListOf<String>()
+        val liveList = mutableListOf<String>()
+
+        for (i in 0 until models.length()) {
+            val item = models.getJSONObject(i)
+            val fullName = item.optString("name", "")
+            val id = fullName.removePrefix("models/")
+            val methods = item.optJSONArray("supportedGenerationMethods")
+            var supportsGenerate = false
+            var supportsBidi = false
+            if (methods != null) {
+                for (m in 0 until methods.length()) {
+                    when (methods.optString(m)) {
+                        "generateContent" -> supportsGenerate = true
+                        "bidiGenerateContent" -> supportsBidi = true
+                    }
+                }
+            }
+            val lower = id.lowercase()
+            val isExcludedPaidOrSpecialty = "pro" in lower ||
+                "argon" in lower ||
+                "ultra" in lower ||
+                "image" in lower ||
+                "tts" in lower ||
+                "embedding" in lower
+
+            val isFlashFreeText = supportsGenerate &&
+                !isExcludedPaidOrSpecialty &&
+                ("flash" in lower || "hydrogen" in lower) &&
+                "audio" !in lower
+
+            if (isFlashFreeText) {
+                textList.add(id)
+            }
+
+            val isFlashFreeLive = supportsBidi &&
+                !isExcludedPaidOrSpecialty &&
+                ("flash" in lower || "live" in lower)
+            if (isFlashFreeLive) {
+                liveList.add(id)
+            }
+        }
+        return DiscoveredFreeModels(textModels = textList, liveModels = liveList)
+    }
+
+    private fun pickBestModel(available: List<String>, priority: List<String>): String {
+        for (preferred in priority) {
+            if (available.any { it.equals(preferred, ignoreCase = true) }) {
+                return available.first { it.equals(preferred, ignoreCase = true) }
+            }
+        }
+        return available.first()
     }
 
     private fun buildRequestJson(
@@ -185,23 +333,17 @@ class GeminiDirectAiRepository(
         history: List<ChatMessageEntity>,
         matchedNotes: List<KnowledgeNoteEntity>
     ): JSONObject {
-        val systemText = buildString {
-            append("You are JARVIS AI, a polite, intelligent, and practical Bangla AI voice and Kotlin coding assistant. ")
-            append("Always reply naturally in clear Bangla (বাংলা) unless the user specifically asks for another language. ")
-            append("Keep spoken explanations concise, helpful, and natural for Bangla text-to-speech. ")
-            append("When providing Kotlin code, put the code inside a fenced ```kotlin ... ``` block and explain it clearly in Bangla. ")
-            append("CRITICAL HONESTY RULE: Never claim to have run, compiled, or tested code unless the user's saved knowledge note explicitly states it was verified. ")
-            append("If saved knowledge notes are provided below, use them and mention their source name or URL accurately.")
-        }
+        val systemText = buildConversationalSystemPrompt(isLiveVoice = false)
 
         val contents = JSONArray()
 
-        // Include up to last 8 saved turns for context (excluding the latest user message if already persisted)
-        val priorTurns = history
+        // Ensure strictly alternating user/model turns so Gemini never rejects or misreads dangling user turns
+        val priorMessages = history
             .dropLastWhile { it.role == "user" && it.text == userQuery }
-            .takeLast(8)
+            .takeLast(14)
 
-        for (msg in priorTurns) {
+        var lastRole: String? = null
+        for (msg in priorMessages) {
             val role = if (msg.role == "user") "user" else "model"
             val fullMsg = buildString {
                 append(msg.text)
@@ -209,11 +351,22 @@ class GeminiDirectAiRepository(
                     append("\n```kotlin\n").append(msg.codeSnippet).append("\n```")
                 }
             }
-            contents.put(
-                JSONObject()
-                    .put("role", role)
-                    .put("parts", JSONArray().put(JSONObject().put("text", fullMsg)))
-            )
+            if (role == lastRole && contents.length() > 0) {
+                // Merge consecutive same-role message so alternation stays valid
+                val prevObj = contents.getJSONObject(contents.length() - 1)
+                val prevParts = prevObj.getJSONArray("parts")
+                val prevText = prevParts.getJSONObject(0).getString("text")
+                prevParts.getJSONObject(0).put("text", "$prevText\n$fullMsg")
+            } else {
+                // Gemini requires first turn in contents to be "user"
+                if (contents.length() == 0 && role != "user") continue
+                contents.put(
+                    JSONObject()
+                        .put("role", role)
+                        .put("parts", JSONArray().put(JSONObject().put("text", fullMsg)))
+                )
+                lastRole = role
+            }
         }
 
         val currentPrompt = buildString {
@@ -233,11 +386,18 @@ class GeminiDirectAiRepository(
             append(userQuery)
         }
 
-        contents.put(
-            JSONObject()
-                .put("role", "user")
-                .put("parts", JSONArray().put(JSONObject().put("text", currentPrompt)))
-        )
+        if (lastRole == "user" && contents.length() > 0) {
+            val prevObj = contents.getJSONObject(contents.length() - 1)
+            val prevParts = prevObj.getJSONArray("parts")
+            val prevText = prevParts.getJSONObject(0).getString("text")
+            prevParts.getJSONObject(0).put("text", "$prevText\n\n$currentPrompt")
+        } else {
+            contents.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", currentPrompt)))
+            )
+        }
 
         return JSONObject()
             .put(
@@ -268,17 +428,49 @@ class GeminiDirectAiRepository(
                     if (t.isNotEmpty()) sb.append(t)
                 }
             }
-            sb.toString().trim().ifEmpty { null }
+            sb.toString().ifEmpty { null }
         }.getOrNull()
     }
 
-    private fun parseApiErrorMessage(rawJson: String): String {
-        return runCatching {
-            val err = JSONObject(rawJson).optJSONObject("error")
-            val status = err?.optString("status", "").orEmpty()
-            val message = err?.optString("message", "").orEmpty()
-            "$status $message".trim()
-        }.getOrDefault("")
+    private fun mapHttpErrorToBangla(code: Int, rawBody: String, modelId: String): String {
+        val apiDetail = sanitizeKeyFromMessage(
+            runCatching {
+                val err = JSONObject(rawBody).optJSONObject("error")
+                val status = err?.optString("status", "").orEmpty()
+                val message = err?.optString("message", "").orEmpty()
+                listOf(status, message).filter { it.isNotBlank() }.joinToString(": ")
+            }.getOrDefault("")
+        )
+        val lower = apiDetail.lowercase()
+        val shortDetail = if (apiDetail.isNotBlank()) " [${apiDetail.take(140)}]" else ""
+
+        return when (code) {
+            400 -> {
+                if ("api_key_invalid" in lower || "api key not valid" in lower || ("invalid" in lower && "key" in lower)) {
+                    "আপনার Gemini API Key সঠিক নয়। Settings-এ গিয়ে সঠিক Key সেভ করুন।$shortDetail"
+                } else {
+                    "Gemini অনুরোধটি গ্রহণ করেনি (HTTP 400)।$shortDetail"
+                }
+            }
+            401, 403 -> "আপনার Gemini API Key ভুল বা অনুমতি নেই (HTTP $code)। Settings-এ Key যাচাই করুন।$shortDetail"
+            404 -> "মডেল \"$modelId\" পাওয়া যায়নি (HTTP 404)। Settings-এ গিয়ে Key যাচাই করুন।$shortDetail"
+            429 -> "বিনামূল্যের Gemini API ব্যবহারের সীমা আপাতত শেষ হয়েছে (HTTP 429)। একটু পর আবার চেষ্টা করুন।$shortDetail"
+            500, 502, 503, 504 -> "Gemini সার্ভার এখন ব্যস্ত আছে (HTTP $code)। কিছুক্ষণ পর আবার চেষ্টা করুন।"
+            else -> "Gemini API ত্রুটি (HTTP $code)।$shortDetail"
+        }
+    }
+
+    private fun mapNetworkExceptionToBangla(e: Exception): String {
+        return when (e) {
+            is UnknownHostException, is ConnectException, is NoRouteToHostException ->
+                "ইন্টারনেট সংযোগ নেই। Wi-Fi বা মোবাইল ডেটা চালু করে আবার চেষ্টা করুন।"
+            is SocketTimeoutException ->
+                "উত্তর আসতে বেশি সময় লাগছে (টাইমআউট)। ইন্টারনেট গতি দেখে আবার চেষ্টা করুন।"
+            else -> {
+                val safeMsg = sanitizeKeyFromMessage(e.localizedMessage ?: "যোগাযোগ করা যায়নি।")
+                "নেটওয়ার্ক ত্রুটি (${e.javaClass.simpleName}): $safeMsg"
+            }
+        }
     }
 
     private fun splitBanglaAndCode(raw: String): Pair<String, String?> {
@@ -299,5 +491,30 @@ class GeminiDirectAiRepository(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        fun buildConversationalSystemPrompt(isLiveVoice: Boolean): String = buildString {
+            append("তুমি JARVIS AI, ব্যবহারকারীর বন্ধু ও ব্যক্তিগত বাংলা এআই সহকারী। ")
+            append("ফোনে বন্ধুর সঙ্গে যেভাবে কথা বলে, ঠিক সেভাবে সহজ, স্বাভাবিক কথ্য বাংলায় উত্তর দাও। ")
+            append("গুরুত্বপূর্ণ নিয়ম:\n")
+            append("১. সবসময় ২ থেকে ৩ বাক্যে ছোট, স্বাভাবিক ও কথোপকথনের ভঙ্গিতে উত্তর দাও—যেন ফোনে কথা বলছ।\n")
+            append("২. তালিকা (bullet বা numbered list), মার্কডাউন বা লম্বা বক্তৃতা একদমই দেবে না")
+            if (isLiveVoice) {
+                append("।\n")
+            } else {
+                append(" (যদি না ব্যবহারকারী নিজে কোড বা বিস্তারিত চায়)।\n")
+            }
+            append("৩. কখনো 'হ্যাঁ, আমি জার্ভিস এআই, কী বলবেন বলুন' বা একই বাঁধা বুলি বারবার বলবে না। সরাসরি আসল উত্তর দাও।\n")
+            append("৪. আগের কথোপকথনের প্রসঙ্গ মনে রেখে উত্তর দাও।\n")
+            if (!isLiveVoice) {
+                append("৫. কোড চাইলে সংক্ষিপ্ত ```kotlin ... ``` ব্লক আর ২-৩ বাক্যে সহজ বাংলায় বুঝিয়ে বলবে।\n")
+            }
+            append("৬. সততা: কোনো কোড নিজে রান বা টেস্ট করেছ বলে মিথ্যা দাবি করবে না, যদি না সংরক্ষিত নলেজ নোটে যাচাইকৃত লেখা থাকে।")
+        }
+
+        fun sanitizeKeyFromMessage(raw: String): String {
+            return raw
+                .replace(Regex("key=[^&\\s\"']+"), "key=***")
+                .replace(Regex("AIza[0-9A-Za-z_\\-]{10,}"), "AIza***")
+        }
     }
 }

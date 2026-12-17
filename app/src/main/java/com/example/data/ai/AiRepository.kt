@@ -2,6 +2,7 @@ package com.example.data.ai
 
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.KnowledgeNoteEntity
+import kotlinx.coroutines.flow.Flow
 
 data class AiReply(
     val banglaText: String,
@@ -10,10 +11,26 @@ data class AiReply(
     val modelUsed: String = ""
 )
 
+data class ApiVerificationResult(
+    val verifiedModelId: String,
+    val availableFreeModels: List<String>,
+    val verifiedLiveModelId: String? = null,
+    val availableLiveModels: List<String> = emptyList(),
+    val message: String
+)
+
+sealed interface AiStreamEvent {
+    data class TextDelta(val delta: String, val accumulatedRaw: String) : AiStreamEvent
+    data class Completed(val reply: AiReply) : AiStreamEvent
+    data class Error(val message: String) : AiStreamEvent
+}
+
 interface AiRepository {
-    suspend fun generateBanglaReply(
+    suspend fun verifyApiKeyAndDiscoverModels(): Result<ApiVerificationResult>
+
+    fun streamBanglaReply(
         userQuery: String,
         history: List<ChatMessageEntity>,
         matchedNotes: List<KnowledgeNoteEntity>
-    ): Result<AiReply>
+    ): Flow<AiStreamEvent>
 }

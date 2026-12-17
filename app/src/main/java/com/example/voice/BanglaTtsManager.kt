@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface TtsStatus {
     data object Initializing : TtsStatus
@@ -27,6 +28,10 @@ class BanglaTtsManager(context: Context) {
     private var readyState: TtsStatus.Ready? = null
     private var speechRate: Float = 1.0f
 
+    private val pendingUtterances = AtomicInteger(0)
+    private var streamCompleted = true
+    private var onQueueIdleCallback: (() -> Unit)? = null
+
     init {
         tts = TextToSpeech(context.applicationContext) { initStatus ->
             if (initStatus == TextToSpeech.SUCCESS) {
@@ -43,18 +48,26 @@ class BanglaTtsManager(context: Context) {
                 }
 
                 override fun onDone(utteranceId: String?) {
-                    _status.value = readyState ?: TtsStatus.Ready(
-                        isBanglaSupported = true,
-                        localeLabel = "bn-BD"
-                    )
+                    val remaining = pendingUtterances.decrementAndGet().coerceAtLeast(0)
+                    if (remaining == 0 && streamCompleted) {
+                        _status.value = readyState ?: TtsStatus.Ready(
+                            isBanglaSupported = true,
+                            localeLabel = "bn-BD"
+                        )
+                        onQueueIdleCallback?.invoke()
+                    }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
+                    pendingUtterances.set(0)
+                    streamCompleted = true
                     _status.value = TtsStatus.Error("ভয়েস আউটপুট চালাতে সমস্যা হয়েছে।")
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
+                    pendingUtterances.set(0)
+                    streamCompleted = true
                     _status.value = TtsStatus.Error(
                         "ভয়েস আউটপুট ব্যর্থ হয়েছে (কোড: $errorCode)।"
                     )
@@ -97,9 +110,47 @@ class BanglaTtsManager(context: Context) {
         engine.setSpeechRate(speechRate)
     }
 
+    fun setOnQueueIdleListener(listener: () -> Unit) {
+        onQueueIdleCallback = listener
+    }
+
     fun setSpeechRate(rate: Float) {
         speechRate = rate.coerceIn(0.6f, 1.6f)
         tts?.setSpeechRate(speechRate)
+    }
+
+    fun beginStreamedReply() {
+        tts?.stop()
+        pendingUtterances.set(0)
+        streamCompleted = false
+    }
+
+    fun speakStreamSentence(sentence: String, messageKey: String) {
+        val engine = tts ?: return
+        val cleanText = cleanForSpeech(sentence)
+        if (cleanText.isBlank()) return
+
+        engine.setSpeechRate(speechRate)
+        val queueMode = if (pendingUtterances.get() == 0) {
+            TextToSpeech.QUEUE_FLUSH
+        } else {
+            TextToSpeech.QUEUE_ADD
+        }
+        pendingUtterances.incrementAndGet()
+        val result = engine.speak(cleanText, queueMode, null, messageKey)
+        if (result == TextToSpeech.ERROR) {
+            pendingUtterances.decrementAndGet().coerceAtLeast(0)
+            _status.value = TtsStatus.Error("বাংলা কণ্ঠে উত্তর পড়া যায়নি।")
+        }
+    }
+
+    fun finishStreamedReply() {
+        streamCompleted = true
+        if (pendingUtterances.get() <= 0) {
+            pendingUtterances.set(0)
+            readyState?.let { _status.value = it }
+            onQueueIdleCallback?.invoke()
+        }
     }
 
     fun speak(rawText: String, utteranceId: String = "jarvis_${System.currentTimeMillis()}") {
@@ -109,21 +160,31 @@ class BanglaTtsManager(context: Context) {
             return
         }
         val cleanText = cleanForSpeech(rawText)
-        if (cleanText.isBlank()) return
+        if (cleanText.isBlank()) {
+            onQueueIdleCallback?.invoke()
+            return
+        }
 
         engine.setSpeechRate(speechRate)
+        pendingUtterances.set(1)
+        streamCompleted = true
         val result = engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (result == TextToSpeech.ERROR) {
+            pendingUtterances.set(0)
             _status.value = TtsStatus.Error("বাংলা কণ্ঠে উত্তর পড়া যায়নি।")
         }
     }
 
     fun stop() {
+        pendingUtterances.set(0)
+        streamCompleted = true
         tts?.stop()
         readyState?.let { _status.value = it }
     }
 
     fun shutdown() {
+        onQueueIdleCallback = null
+        pendingUtterances.set(0)
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -132,7 +193,6 @@ class BanglaTtsManager(context: Context) {
     private fun cleanForSpeech(input: String): String {
         return input
             .replace(Regex("```[\\s\\S]*?```"), " কোড উদাহরণ স্ক্রিনে দেখানো হয়েছে। ")
-            .replace(Regex("\\[.*?]"), " ")
             .replace(Regex("[#*_`~|>]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
