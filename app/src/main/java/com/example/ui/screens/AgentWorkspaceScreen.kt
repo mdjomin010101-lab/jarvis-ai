@@ -1,0 +1,595 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Games
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhoneInTalk
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.agent.AutonomousStudyState
+import com.example.agent.BackupRecord
+import com.example.agent.BuiltWebProject
+import com.example.agent.CleanableFileItem
+import com.example.agent.DetectedProblem
+import com.example.agent.FeatureSuggestion
+import com.example.agent.MaintenanceStatus
+import com.example.agent.PauseReason
+import com.example.agent.StorageStatus
+import com.example.data.local.GitHubRepoConfig
+import com.example.ui.components.SelfMaintenanceSection
+import com.example.ui.theme.JarvisAmber
+import com.example.ui.theme.JarvisCyan
+import com.example.ui.theme.JarvisEmerald
+import com.example.ui.theme.JetBrainsMonoFontFamily
+
+@Composable
+fun AgentWorkspaceScreen(
+    isAccessibilityConnected: Boolean,
+    screenSummary: String,
+    isCallActive: Boolean,
+    studyState: AutonomousStudyState,
+    memoryNotesText: String,
+    builtProjects: List<BuiltWebProject>,
+    isBuildingWebProject: Boolean,
+    storageStatus: StorageStatus,
+    disposableFiles: List<CleanableFileItem>,
+    onOpenAccessibilitySettings: () -> Unit,
+    onRefreshPhoneStatePermission: () -> Unit,
+    onReadScreen: () -> Unit,
+    onOpenBrowser: (String) -> Unit,
+    onOpenYouTube: () -> Unit,
+    onStartStudy: (Boolean) -> Unit,
+    onPauseStudy: () -> Unit,
+    onResumeStudy: () -> Unit,
+    onBuildWebProject: (String) -> Unit,
+    onOpenBuiltUrl: (String) -> Unit,
+    onScanStorage: () -> Unit,
+    onRequestDeleteFile: (CleanableFileItem) -> Unit,
+    formatBytes: (Long) -> String,
+    maintenanceStatus: MaintenanceStatus,
+    detectedProblems: List<DetectedProblem>,
+    pendingSuggestion: FeatureSuggestion?,
+    backups: List<BackupRecord>,
+    gitHubConfig: GitHubRepoConfig,
+    onRequestSelfUpdate: (String) -> Unit,
+    onCheckFeatureSuggestion: () -> Unit,
+    onAcceptSuggestion: () -> Unit,
+    onDeclineSuggestion: () -> Unit,
+    onRunDiagnostics: () -> Unit,
+    onApproveFixProblem: (DetectedProblem) -> Unit,
+    onDismissProblem: (DetectedProblem) -> Unit,
+    onCreateManualBackup: () -> Unit,
+    onRestoreBackup: (BackupRecord) -> Unit,
+    onSaveGitHubConfig: (owner: String, repo: String, branch: String, token: String) -> Unit,
+    onClearGitHubConfig: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var gamePrompt by remember { mutableStateOf("") }
+    var showFullNotes by remember { mutableStateOf(false) }
+
+    var hasPhonePerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_PHONE_STATE
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val phonePermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasPhonePerm = granted
+        if (granted) onRefreshPhoneStatePermission()
+    }
+
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 840.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = "J.A.R.V.I.S // অটোনোমাস এজেন্ট ও মেমরি",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+
+            // 1. Phone Control (Accessibility) & Call Pause Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(
+                    1.dp,
+                    if (isAccessibilityConnected) JarvisEmerald.copy(alpha = 0.55f) else JarvisAmber.copy(alpha = 0.55f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.AccessibilityNew, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("ফোন কন্ট্রোল ও কল পজ", style = MaterialTheme.typography.titleMedium)
+                        }
+                        Surface(
+                            color = if (isAccessibilityConnected) JarvisEmerald.copy(alpha = 0.16f) else JarvisAmber.copy(alpha = 0.16f),
+                            shape = MaterialTheme.shapes.extraSmall
+                        ) {
+                            Text(
+                                text = if (isAccessibilityConnected) "Accessibility চালু" else "চালু নেই",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isAccessibilityConnected) JarvisEmerald else JarvisAmber,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Accessibility চালু থাকলে জার্ভিস পর্দা পড়তে, ট্যাপ করতে, টাইপ করতে, ব্রাউজার/ইউটিউব খুলতে এবং আপনি ফোন ধরলে সাথে সাথে থামতে পারে।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onOpenAccessibilitySettings,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("enable_accessibility_button")
+                        ) {
+                            Text(if (isAccessibilityConnected) "Accessibility সেটিংস" else "Accessibility চালু করুন")
+                        }
+
+                        if (!hasPhonePerm) {
+                            OutlinedButton(
+                                onClick = { phonePermLauncher.launch(Manifest.permission.READ_PHONE_STATE) },
+                                modifier = Modifier.testTag("grant_phone_state_button")
+                            ) {
+                                Icon(Icons.Rounded.PhoneInTalk, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.size(6.dp))
+                                Text("কল অনুমতি")
+                            }
+                        }
+                    }
+
+                    if (isCallActive) {
+                        Text(
+                            text = "ফোন কল চলছে — চলমান কাজ পজ করা আছে (মেসেজ উপেক্ষা করা হয়)।",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = JarvisAmber
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AssistChip(
+                            onClick = onReadScreen,
+                            leadingIcon = { Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("স্ক্রিন পড়ো") }
+                        )
+                        AssistChip(
+                            onClick = { onOpenBrowser("https://www.google.com") },
+                            leadingIcon = { Icon(Icons.Rounded.Public, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("ব্রাউজার খোলো") }
+                        )
+                        AssistChip(
+                            onClick = onOpenYouTube,
+                            leadingIcon = { Icon(Icons.Rounded.SmartDisplay, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("YouTube খোলো") }
+                        )
+                    }
+
+                    if (screenSummary.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = screenSummary,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Autonomous Coding Study Card (HTML, CSS, JS)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("স্বয়ংক্রিয় কোডিং শেখা (HTML, CSS, JS)", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    when (studyState) {
+                        AutonomousStudyState.Idle -> {
+                            Text(
+                                text = "শুরু করলে জার্ভিস নিজে HTML, CSS ও JavaScript কোর্স ধাপে ধাপে পড়ে নোট করবে এবং ১টি কোর্স শেষ হলেই আপনাকে জানাবে।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        is AutonomousStudyState.Studying -> {
+                            Text(
+                                text = "পড়ছে (${studyState.currentStep}/${studyState.totalSteps}): ${studyState.currentTitle}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = JarvisCyan
+                            )
+                            LinearProgressIndicator(
+                                progress = { studyState.currentStep.toFloat() / studyState.totalSteps.coerceAtLeast(1) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        is AutonomousStudyState.Paused -> {
+                            val why = when (studyState.reason) {
+                                PauseReason.INCOMING_CALL -> "কল আসায় পজ করা আছে (কল শেষ হলে নিজে চলবে)"
+                                PauseReason.USER_TOUCH -> "আপনি ফোন ধরায় থেমেছে — \"resume\" বলুন বা বাটনে চাপ দিন"
+                                PauseReason.MANUAL_PAUSE -> "বিরতি দেওয়া আছে"
+                                PauseReason.NONE -> "বিরতি"
+                            }
+                            Text(
+                                text = "$why • পরের ধাপ ${studyState.nextStep}/${studyState.totalSteps}: ${studyState.currentTitle}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = JarvisAmber
+                            )
+                        }
+                        is AutonomousStudyState.Completed -> {
+                            Text(
+                                text = "${studyState.courseName} কোর্স সম্পূর্ণ শেষ হয়েছে (${studyState.totalSteps}/${studyState.totalSteps})।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = JarvisEmerald
+                            )
+                        }
+                        is AutonomousStudyState.Error -> {
+                            Text(
+                                text = studyState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when (studyState) {
+                            is AutonomousStudyState.Studying -> {
+                                OutlinedButton(
+                                    onClick = onPauseStudy,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("বিরতি")
+                                }
+                            }
+                            is AutonomousStudyState.Paused -> {
+                                Button(
+                                    onClick = onResumeStudy,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("resume_study_button")
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("Resume")
+                                }
+                                OutlinedButton(onClick = { onStartStudy(true) }) {
+                                    Text("নতুন করে")
+                                }
+                            }
+                            else -> {
+                                Button(
+                                    onClick = { onStartStudy(false) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("start_study_button")
+                                ) {
+                                    Text("কোর্স শুরু করো")
+                                }
+                                OutlinedButton(onClick = { onStartStudy(true) }) {
+                                    Text("ব্রাউজারসহ শেখো")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Web Game & Website Builder Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Games, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("ওয়েব গেম ও ওয়েবসাইট বিল্ডার", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    OutlinedTextField(
+                        value = gamePrompt,
+                        onValueChange = { gamePrompt = it },
+                        label = { Text("কী গেম বা ওয়েবসাইট বানাতে চান?") },
+                        placeholder = { Text("যেমন: মোবাইল স্নেক গেম বা সায়েন্টিফিক ক্যালকুলেটর") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("Snake Game", "Tic-Tac-Toe Game", "Space Shooter", "Modern Calculator Site").forEach { idea ->
+                            AssistChip(
+                                onClick = { gamePrompt = idea },
+                                label = { Text(idea) }
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            if (gamePrompt.isNotBlank()) {
+                                onBuildWebProject(gamePrompt)
+                                gamePrompt = ""
+                            }
+                        },
+                        enabled = gamePrompt.isNotBlank() && !isBuildingWebProject,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("build_web_project_button")
+                    ) {
+                        Text(if (isBuildingWebProject) "নোট পড়ে তৈরি হচ্ছে..." else "ওয়েব গেম / সাইট বানান ও লিংক দিন")
+                    }
+
+                    if (isBuildingWebProject) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    builtProjects.forEach { proj ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(proj.title, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = proj.url,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                        color = JarvisCyan
+                                    )
+                                }
+                                Button(onClick = { onOpenBuiltUrl(proj.url) }) {
+                                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("চালান")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Persistent Memory Notes File Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Description, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("স্থায়ী মেমরি নোটস (jarvis_memory_notes.md)", style = MaterialTheme.typography.titleSmall)
+                        }
+                        OutlinedButton(onClick = { showFullNotes = !showFullNotes }) {
+                            Text(if (showFullNotes) "সংক্ষেপ" else "সব দেখুন")
+                        }
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = if (showFullNotes) 320.dp else 130.dp)
+                    ) {
+                        Text(
+                            text = if (showFullNotes) memoryNotesText else memoryNotesText.takeLast(700),
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            modifier = Modifier
+                                .verticalScroll(rememberScrollState())
+                                .padding(10.dp)
+                        )
+                    }
+                }
+            }
+
+            // 5. Storage Monitor & Safe Permission-Gated Cleanup Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.CleaningServices, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("স্টোরেজ ও নিরাপদ ক্লিনআপ", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    Text(
+                        text = "খালি জায়গা: ${formatBytes(storageStatus.freeBytes)} / মোট: ${formatBytes(storageStatus.totalBytes)}" +
+                            if (storageStatus.isLowStorage) " (স্টোরেজ কম!)" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (storageStatus.isLowStorage) JarvisAmber else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedButton(
+                        onClick = onScanStorage,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("অপ্রয়োজনীয় ক্যাশ/টেম্প ফাইল খুঁজুন")
+                    }
+
+                    disposableFiles.take(8).forEach { file ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(file.name, style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    text = "${file.category} • ${formatBytes(file.sizeBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            OutlinedButton(onClick = { onRequestDeleteFile(file) }) {
+                                Text("ডিলিট অনুমতি")
+                            }
+                        }
+                    }
+                }
+            }
+
+            SelfMaintenanceSection(
+                maintenanceStatus = maintenanceStatus,
+                detectedProblems = detectedProblems,
+                pendingSuggestion = pendingSuggestion,
+                backups = backups,
+                gitHubConfig = gitHubConfig,
+                onRequestSelfUpdate = onRequestSelfUpdate,
+                onCheckFeatureSuggestion = onCheckFeatureSuggestion,
+                onAcceptSuggestion = onAcceptSuggestion,
+                onDeclineSuggestion = onDeclineSuggestion,
+                onRunDiagnostics = onRunDiagnostics,
+                onApproveFixProblem = onApproveFixProblem,
+                onDismissProblem = onDismissProblem,
+                onCreateManualBackup = onCreateManualBackup,
+                onRestoreBackup = onRestoreBackup,
+                onSaveGitHubConfig = onSaveGitHubConfig,
+                onClearGitHubConfig = onClearGitHubConfig,
+                onOpenUrl = onOpenBuiltUrl
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}

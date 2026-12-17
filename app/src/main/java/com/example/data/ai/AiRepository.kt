@@ -31,6 +31,7 @@ interface AiRepository {
     fun streamBanglaReply(
         userQuery: String,
         history: List<ChatMessageEntity>,
-        matchedNotes: List<KnowledgeNoteEntity>
+        matchedNotes: List<KnowledgeNoteEntity>,
+        memoryNotesContext: String = ""
     ): Flow<AiStreamEvent>
 }

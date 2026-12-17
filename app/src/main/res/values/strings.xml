@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Jarvis AI</string>
+    <string name="accessibility_service_label">JARVIS AI Phone Control</string>
+    <string name="accessibility_service_description">Allows JARVIS AI to read on-screen text, tap buttons, type into fields, open Browser or YouTube on your command, and pause immediately when you touch your phone.</string>
 </resources>

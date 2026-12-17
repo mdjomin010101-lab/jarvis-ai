@@ -1,0 +1,184 @@
+package com.example.agent
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+data class DetectedProblem(
+    val id: String,
+    val title: String,
+    val simpleExplanation: String,
+    val suspectedFile: String,
+    val technicalDetail: String,
+    val detectedAtMs: Long,
+    val canAttemptLocalRecovery: Boolean = true
+)
+
+/**
+ * Captures real errors/bugs inside JARVIS (including previous uncaught exceptions and
+ * runtime subsystem errors) without ever silently modifying or fixing anything.
+ * All fixes strictly require explicit owner confirmation ("yes").
+ */
+class AppDiagnosticsMonitor(context: Context) {
+    private val appContext = context.applicationContext
+    private val crashFile = File(appContext.filesDir, "jarvis_last_crash.json")
+    private val lock = Any()
+
+    private val _problems = MutableStateFlow<List<DetectedProblem>>(emptyList())
+    val problems: StateFlow<List<DetectedProblem>> = _problems.asStateFlow()
+
+    @Volatile
+    private var crashHookInstalled = false
+
+    init {
+        loadPersistedCrashIfAny()
+    }
+
+    fun installUncaughtExceptionMonitor() {
+        if (crashHookInstalled) return
+        crashHookInstalled = true
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val topFrame = throwable.stackTrace.firstOrNull {
+                    it.className.startsWith("com.example")
+                } ?: throwable.stackTrace.firstOrNull()
+
+                val suspected = topFrame?.fileName?.let { "app/src/main/java/.../$it" }
+                    ?: "app/src/main/java/com/example/ui/JarvisViewModel.kt"
+
+                val obj = JSONObject()
+                    .put("id", "crash_${System.currentTimeMillis()}")
+                    .put("title", "App Crash (${throwable.javaClass.simpleName})")
+                    .put(
+                        "simpleExplanation",
+                        "আগেরবার ব্যবহারের সময় অ্যাপে একটি হঠাৎ বন্ধ হয়ে যাওয়ার সমস্যা হয়েছে (${throwable.message?.take(120) ?: throwable.javaClass.simpleName})।"
+                    )
+                    .put("suspectedFile", suspected)
+                    .put(
+                        "technicalDetail",
+                        "Thread=${thread.name}: ${throwable.stackTraceToString().take(800)}"
+                    )
+                    .put("detectedAtMs", System.currentTimeMillis())
+                crashFile.writeText(obj.toString(), Charsets.UTF_8)
+            }
+            previousHandler?.uncaughtException(thread, throwable)
+        }
+    }
+
+    fun reportProblem(
+        key: String,
+        title: String,
+        simpleExplanation: String,
+        suspectedFile: String,
+        technicalDetail: String
+    ): DetectedProblem {
+        val now = System.currentTimeMillis()
+        val problem = DetectedProblem(
+            id = key,
+            title = title,
+            simpleExplanation = simpleExplanation,
+            suspectedFile = suspectedFile,
+            technicalDetail = technicalDetail.take(600),
+            detectedAtMs = now
+        )
+        synchronized(lock) {
+            val updated = (_problems.value.filterNot { it.id == key } + problem)
+                .sortedByDescending { it.detectedAtMs }
+                .take(12)
+            _problems.value = updated
+        }
+        return problem
+    }
+
+    fun resolveProblem(problemId: String) {
+        synchronized(lock) {
+            _problems.value = _problems.value.filterNot { it.id == problemId }
+            if (problemId.startsWith("crash_") && crashFile.exists()) {
+                runCatching { crashFile.delete() }
+            }
+        }
+    }
+
+    fun runHealthCheck(
+        hasApiKey: Boolean,
+        isAccessibilityConnected: Boolean,
+        memoryNotesBytes: Long,
+        isWebServerRunning: Boolean
+    ): List<DetectedProblem> {
+        // Only surface genuine issues — never invent problems
+        if (!hasApiKey) {
+            reportProblem(
+                key = "missing_api_key",
+                title = "Gemini API Key পাওয়া যায়নি",
+                simpleExplanation = "AI উত্তর ও ওয়েব গেম তৈরির জন্য Settings-এ একটি Gemini API Key সংরক্ষণ করা দরকার।",
+                suspectedFile = "app/src/main/java/com/example/data/local/SecureKeyStore.kt",
+                technicalDetail = "SecureKeyStore.hasApiKey == false"
+            )
+        } else {
+            resolveProblem("missing_api_key")
+        }
+
+        if (memoryNotesBytes <= 0L) {
+            reportProblem(
+                key = "memory_notes_empty",
+                title = "মেমরি নোটস ফাইল তৈরি হয়নি",
+                simpleExplanation = "jarvis_memory_notes.md ফাইলটি পাওয়া যাচ্ছে না বা খালি।",
+                suspectedFile = "app/src/main/java/com/example/agent/MemoryNotesManager.kt",
+                technicalDetail = "notesFile.length() <= 0"
+            )
+        } else {
+            resolveProblem("memory_notes_empty")
+        }
+
+        if (!isAccessibilityConnected) {
+            reportProblem(
+                key = "accessibility_disabled",
+                title = "Accessibility অনুমতি বন্ধ আছে",
+                simpleExplanation = "স্ক্রিন পড়া, ট্যাপ করা, টাইপ করা এবং আপনি ফোন ধরলে সাথে সাথে থামার জন্য Accessibility চালু করা দরকার।",
+                suspectedFile = "app/src/main/java/com/example/agent/JarvisAccessibilityService.kt",
+                technicalDetail = "JarvisAccessibilityService.isConnected == false"
+            )
+        } else {
+            resolveProblem("accessibility_disabled")
+        }
+
+        return _problems.value
+    }
+
+    private fun loadPersistedCrashIfAny() {
+        if (!crashFile.exists()) return
+        runCatching {
+            val obj = JSONObject(crashFile.readText(Charsets.UTF_8))
+            val problem = DetectedProblem(
+                id = obj.getString("id"),
+                title = obj.getString("title"),
+                simpleExplanation = obj.getString("simpleExplanation"),
+                suspectedFile = obj.optString("suspectedFile", ""),
+                technicalDetail = obj.optString("technicalDetail", ""),
+                detectedAtMs = obj.optLong("detectedAtMs", System.currentTimeMillis())
+            )
+            _problems.value = listOf(problem)
+        }
+    }
+
+    fun exportDiagnosticSummary(): String {
+        val current = _problems.value
+        if (current.isEmpty()) return "No runtime problems detected."
+        val arr = JSONArray()
+        current.forEach {
+            arr.put(
+                JSONObject()
+                    .put("id", it.id)
+                    .put("title", it.title)
+                    .put("file", it.suspectedFile)
+                    .put("explanation", it.simpleExplanation)
+            )
+        }
+        return arr.toString(2)
+    }
+}

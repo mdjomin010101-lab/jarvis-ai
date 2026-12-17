@@ -98,6 +98,7 @@ fun AssistantScreen(
     onStopSpeaking: () -> Unit,
     onClearError: () -> Unit,
     onClearHistory: () -> Unit,
+    onOpenLink: (String) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -389,6 +390,7 @@ fun AssistantScreen(
                                     ttsStatus.utteranceId == "msg_${msg.id}",
                                 onSpeak = { onSpeakMessage(msg) },
                                 onStopSpeak = onStopSpeaking,
+                                onOpenLink = onOpenLink,
                                 onCopyCode = { code ->
                                     clipboard.setText(AnnotatedString(code))
                                     onShowMessage("কোটলিন কোড কপি হয়েছে।")
@@ -623,6 +625,7 @@ private fun ChatMessageBubble(
     isSpeakingThis: Boolean,
     onSpeak: () -> Unit,
     onStopSpeak: () -> Unit,
+    onOpenLink: (String) -> Unit,
     onCopyCode: (String) -> Unit
 ) {
     val isUser = message.role == "user"
@@ -694,6 +697,19 @@ private fun ChatMessageBubble(
                         MaterialTheme.colorScheme.onSurface
                     }
                 )
+
+                val detectedUrl = remember(message.text) {
+                    Regex("https?://[^\\s\\)\\]]+").find(message.text)?.value
+                }
+                if (!isUser && detectedUrl != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = { onOpenLink(detectedUrl) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("ব্রাউজারে ওপেন করুন / Open Link")
+                    }
+                }
 
                 if (!message.codeSnippet.isNullOrBlank()) {
                     Spacer(modifier = Modifier.height(10.dp))

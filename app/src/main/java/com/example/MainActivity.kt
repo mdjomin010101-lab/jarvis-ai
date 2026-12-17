@@ -16,10 +16,15 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -30,6 +35,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +56,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.ui.JarvisViewModel
 import com.example.ui.components.ExternalAppPermissionDialog
 import com.example.ui.components.OnlineSearchPermissionDialog
+import com.example.ui.screens.AgentWorkspaceScreen
 import com.example.ui.screens.AssistantScreen
 import com.example.ui.screens.KnowledgeScreen
 import com.example.ui.screens.SettingsScreen
@@ -58,6 +65,7 @@ import kotlinx.coroutines.launch
 
 const val ROUTE_ASSISTANT = "assistant"
 const val ROUTE_KNOWLEDGE = "knowledge"
+const val ROUTE_AGENT = "agent"
 const val ROUTE_SETTINGS = "settings"
 
 private data class NavDestinationItem(
@@ -117,6 +125,25 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
     val pendingExternalDesc by viewModel.pendingExternalActionDescription.collectAsStateWithLifecycle()
     val snackbarMsg by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
+    val isAccessibilityConnected by viewModel.isAccessibilityConnected.collectAsStateWithLifecycle()
+    val screenSummary by viewModel.screenSummary.collectAsStateWithLifecycle()
+    val isCallActive by viewModel.isCallActive.collectAsStateWithLifecycle()
+    val studyState by viewModel.studyState.collectAsStateWithLifecycle()
+    val memoryNotesText by viewModel.memoryNotesText.collectAsStateWithLifecycle()
+    val builtProjects by viewModel.builtProjects.collectAsStateWithLifecycle()
+    val isBuildingWebProject by viewModel.isBuildingWebProject.collectAsStateWithLifecycle()
+    val storageStatus by viewModel.storageStatus.collectAsStateWithLifecycle()
+    val disposableFiles by viewModel.disposableFiles.collectAsStateWithLifecycle()
+    val pendingDeleteFile by viewModel.pendingDeleteFile.collectAsStateWithLifecycle()
+
+    val maintenanceStatus by viewModel.maintenanceStatus.collectAsStateWithLifecycle()
+    val detectedProblems by viewModel.detectedProblems.collectAsStateWithLifecycle()
+    val pendingProblemFix by viewModel.pendingProblemFix.collectAsStateWithLifecycle()
+    val pendingSuggestion by viewModel.pendingSuggestion.collectAsStateWithLifecycle()
+    val pendingUpdateApproval by viewModel.pendingUpdateApproval.collectAsStateWithLifecycle()
+    val maintenanceBackups by viewModel.maintenanceBackups.collectAsStateWithLifecycle()
+    val gitHubConfig by viewModel.gitHubConfig.collectAsStateWithLifecycle()
+
     LaunchedEffect(snackbarMsg) {
         val msg = snackbarMsg
         if (!msg.isNullOrBlank()) {
@@ -164,6 +191,134 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
         )
     }
 
+    pendingDeleteFile?.let { fileToDelete ->
+        AlertDialog(
+            onDismissRequest = { viewModel.declinePendingFileDeletion() },
+            title = { Text("ফাইল ডিলিটের অনুমতি দিন") },
+            text = {
+                Text(
+                    "ফাইলের নাম: ${fileToDelete.name}\n" +
+                        "ধরন: ${fileToDelete.category}\n" +
+                        "সাইজ: ${viewModel.formatBytes(fileToDelete.sizeBytes)}\n\n" +
+                        "আপনি স্পষ্টভাবে \"হ্যাঁ\" না বললে আমি এই ফাইলটি মুছব না। ডিলিট করতে চান?"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.confirmPendingFileDeletion() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_file_yes")
+                ) {
+                    Text("হ্যাঁ (Yes)")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.declinePendingFileDeletion() },
+                    modifier = Modifier.testTag("decline_delete_file_no")
+                ) {
+                    Text("না (No - রাখুন)")
+                }
+            }
+        )
+    }
+
+    // Rule 9: Explicit permission dialog before fixing any detected app problem
+    if (pendingDeleteFile == null) {
+        pendingProblemFix?.let { problem ->
+            AlertDialog(
+                onDismissRequest = { viewModel.declineProblemFix() },
+                title = { Text("সমস্যা পাওয়া গেছে: ${problem.title}") },
+                text = {
+                    Text(
+                        "${problem.simpleExplanation}\n\n" +
+                            "ঠিক করার আগে বর্তমান ভার্সনের ব্যাকআপ নেওয়া হবে এবং ফিক্স করার পর আমি নিজে ইনস্টল করব না। সমস্যাটি কি ঠিক করব?"
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.approveProblemFix(problem) },
+                        modifier = Modifier.testTag("confirm_fix_problem_yes")
+                    ) {
+                        Text("Yes (ঠিক করো)")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { viewModel.declineProblemFix() },
+                        modifier = Modifier.testTag("decline_fix_problem_no")
+                    ) {
+                        Text("No (বাদ দাও)")
+                    }
+                }
+            )
+        }
+    }
+
+    // Rule 8: Explicit permission dialog for online new feature suggestion
+    if (pendingDeleteFile == null && pendingProblemFix == null) {
+        pendingSuggestion?.let { sug ->
+            AlertDialog(
+                onDismissRequest = { viewModel.declinePendingSuggestion() },
+                title = { Text("নতুন ফিচার সাজেশন: ${sug.title}") },
+                text = {
+                    Text("${sug.simpleDescription}\n\nShould I add this?")
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.acceptPendingSuggestion() },
+                        modifier = Modifier.testTag("confirm_suggestion_yes")
+                    ) {
+                        Text("Yes (যোগ করো)")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { viewModel.declinePendingSuggestion() },
+                        modifier = Modifier.testTag("decline_suggestion_no_dialog")
+                    ) {
+                        Text("No (দরকার নেই)")
+                    }
+                }
+            )
+        }
+    }
+
+    // Rule 7 & 10: Explicit permission dialog before self-updating own app code
+    if (pendingDeleteFile == null && pendingProblemFix == null && pendingSuggestion == null) {
+        pendingUpdateApproval?.let { upd ->
+            AlertDialog(
+                onDismissRequest = { viewModel.declinePendingSelfUpdate() },
+                title = { Text("নিজেকে আপডেট করার অনুমতি") },
+                text = {
+                    Text(
+                        "পরিবর্তন: ${upd.description}\n\n" +
+                            "শুরু করার আগে বর্তমান ভার্সনের ব্যাকআপ রাখা হবে, শুধু নিজের প্রজেক্টের কোড আপডেট করে টেস্ট করা হবে, এবং কখনোই নিজে ইনস্টল করা হবে না। শুরু করব?"
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.confirmPendingSelfUpdate() },
+                        modifier = Modifier.testTag("confirm_self_update_yes")
+                    ) {
+                        Text("Yes (শুরু করো)")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { viewModel.declinePendingSelfUpdate() },
+                        modifier = Modifier.testTag("decline_self_update_no")
+                    ) {
+                        Text("No (বাতিল)")
+                    }
+                }
+            )
+        }
+    }
+
     val destinations = remember {
         listOf(
             NavDestinationItem(
@@ -172,6 +327,13 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                 selectedIcon = Icons.Rounded.GraphicEq,
                 unselectedIcon = Icons.Outlined.GraphicEq,
                 testTag = "nav_assistant"
+            ),
+            NavDestinationItem(
+                route = ROUTE_AGENT,
+                label = "এজেন্ট",
+                selectedIcon = Icons.Rounded.SmartToy,
+                unselectedIcon = Icons.Outlined.SmartToy,
+                testTag = "nav_agent"
             ),
             NavDestinationItem(
                 route = ROUTE_KNOWLEDGE,
@@ -287,9 +449,55 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             onStopSpeaking = { viewModel.stopSpeaking() },
                             onClearError = { viewModel.clearAssistantError() },
                             onClearHistory = { viewModel.clearChatHistory() },
+                            onOpenLink = { url -> openUrlSafely(url) },
                             onShowMessage = { msg ->
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
                             }
+                        )
+                    }
+
+                    composable(ROUTE_AGENT) {
+                        AgentWorkspaceScreen(
+                            isAccessibilityConnected = isAccessibilityConnected,
+                            screenSummary = screenSummary,
+                            isCallActive = isCallActive,
+                            studyState = studyState,
+                            memoryNotesText = memoryNotesText,
+                            builtProjects = builtProjects,
+                            isBuildingWebProject = isBuildingWebProject,
+                            storageStatus = storageStatus,
+                            disposableFiles = disposableFiles,
+                            onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                            onRefreshPhoneStatePermission = { viewModel.refreshPhoneStatePermission() },
+                            onReadScreen = { viewModel.readPhoneScreenNow() },
+                            onOpenBrowser = { query -> viewModel.openBrowserFromAgent(query) },
+                            onOpenYouTube = { viewModel.openYouTubeFromAgent() },
+                            onStartStudy = { openBrowser -> viewModel.startAutonomousStudy(openBrowser) },
+                            onPauseStudy = { viewModel.pauseAutonomousStudy() },
+                            onResumeStudy = { viewModel.resumeAutonomousStudy() },
+                            onBuildWebProject = { prompt -> viewModel.buildWebProject(prompt) },
+                            onOpenBuiltUrl = { url -> openUrlSafely(url) },
+                            onScanStorage = { viewModel.scanStorageAndPrompt() },
+                            onRequestDeleteFile = { item -> viewModel.requestDeleteFilePermission(item) },
+                            formatBytes = { bytes -> viewModel.formatBytes(bytes) },
+                            maintenanceStatus = maintenanceStatus,
+                            detectedProblems = detectedProblems,
+                            pendingSuggestion = pendingSuggestion,
+                            backups = maintenanceBackups,
+                            gitHubConfig = gitHubConfig,
+                            onRequestSelfUpdate = { desc -> viewModel.requestSelfUpdate(desc) },
+                            onCheckFeatureSuggestion = { viewModel.checkFeatureSuggestionNow() },
+                            onAcceptSuggestion = { viewModel.acceptPendingSuggestion() },
+                            onDeclineSuggestion = { viewModel.declinePendingSuggestion() },
+                            onRunDiagnostics = { viewModel.runAppDiagnosticsNow() },
+                            onApproveFixProblem = { prob -> viewModel.approveProblemFix(prob) },
+                            onDismissProblem = { viewModel.declineProblemFix() },
+                            onCreateManualBackup = { viewModel.createManualBackup() },
+                            onRestoreBackup = { bk -> viewModel.restoreBackupRecord(bk) },
+                            onSaveGitHubConfig = { owner, repo, branch, token ->
+                                viewModel.saveGitHubConfig(owner, repo, branch, token)
+                            },
+                            onClearGitHubConfig = { viewModel.clearGitHubConfig() }
                         )
                     }
 

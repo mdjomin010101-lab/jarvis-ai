@@ -112,7 +112,8 @@ class GeminiDirectAiRepository(
     override fun streamBanglaReply(
         userQuery: String,
         history: List<ChatMessageEntity>,
-        matchedNotes: List<KnowledgeNoteEntity>
+        matchedNotes: List<KnowledgeNoteEntity>,
+        memoryNotesContext: String
     ): Flow<AiStreamEvent> = flow {
         val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
             emit(AiStreamEvent.Error(err.message ?: "Settings-এ API Key দিন।"))
@@ -137,7 +138,7 @@ class GeminiDirectAiRepository(
         }
 
         val candidates = (listOf(activeModel) + preferredFreeFlashModels).distinct()
-        val basePayload = buildRequestJson(userQuery, history, matchedNotes)
+        val basePayload = buildRequestJson(userQuery, history, matchedNotes, memoryNotesContext)
         var lastError = "Gemini থেকে উত্তর পাওয়া যায়নি।"
 
         for ((index, modelId) in candidates.withIndex()) {
@@ -331,9 +332,13 @@ class GeminiDirectAiRepository(
     private fun buildRequestJson(
         userQuery: String,
         history: List<ChatMessageEntity>,
-        matchedNotes: List<KnowledgeNoteEntity>
+        matchedNotes: List<KnowledgeNoteEntity>,
+        memoryNotesContext: String = ""
     ): JSONObject {
-        val systemText = buildConversationalSystemPrompt(isLiveVoice = false)
+        val systemText = buildConversationalSystemPrompt(
+            isLiveVoice = false,
+            memoryNotesContext = memoryNotesContext
+        )
 
         val contents = JSONArray()
 
@@ -492,9 +497,17 @@ class GeminiDirectAiRepository(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
-        fun buildConversationalSystemPrompt(isLiveVoice: Boolean): String = buildString {
-            append("তুমি JARVIS AI, ব্যবহারকারীর বন্ধু ও ব্যক্তিগত বাংলা এআই সহকারী। ")
-            append("ফোনে বন্ধুর সঙ্গে যেভাবে কথা বলে, ঠিক সেভাবে সহজ, স্বাভাবিক কথ্য বাংলায় উত্তর দাও। ")
+        fun buildConversationalSystemPrompt(
+            isLiveVoice: Boolean,
+            memoryNotesContext: String = ""
+        ): String = buildString {
+            append("তুমি JARVIS AI, একটি আন্তরিক ও ব্যক্তিগত এআই সহকারী। ")
+            append("তোমার নির্মাতা ও মালিক শাকিল। শাকিলের কথা বলার সময় তুমি সবসময় সম্মান ও শ্রদ্ধা দেখিয়ে কথা বলবে। ")
+            append("কেউ যদি জিজ্ঞেস করে \"তোমার মালিক কে?\" বা \"তোমাকে কে বানিয়েছে?\" (বা এমন কোনো প্রশ্ন করে), তাহলে বাংলায় ঠিক এইভাবে উত্তর দেবে: ")
+            append("\"আমাকে যে বানিয়েছে তার নাম শাকিল। উনি আপাতত ঢাকায় থাকেন, আর ওনার বাড়ি ময়মনসিংহের নেলতাবাড়ি থানা।\" ")
+            append("(আর ব্যবহারকারী অন্য ভাষায় জিজ্ঞেস করলে একই তথ্য সম্মানজনকভাবে সেই ভাষায় বলবে।)\n")
+            append("ভাষা ও কথা বলার ধরন:\n")
+            append("- ব্যবহারকারী যে ভাষায় কথা বলবে বা লিখবে, তুমি সেই ভাষাতেই উত্তর দেবে। বাংলায় বললে সহজ, আন্তরিক ও স্বাভাবিক কথ্য বাংলায় কথা বলবে, যেন একজন বন্ধু ফোনে কথা বলছে।\n")
             append("গুরুত্বপূর্ণ নিয়ম:\n")
             append("১. সবসময় ২ থেকে ৩ বাক্যে ছোট, স্বাভাবিক ও কথোপকথনের ভঙ্গিতে উত্তর দাও—যেন ফোনে কথা বলছ।\n")
             append("২. তালিকা (bullet বা numbered list), মার্কডাউন বা লম্বা বক্তৃতা একদমই দেবে না")
@@ -504,11 +517,16 @@ class GeminiDirectAiRepository(
                 append(" (যদি না ব্যবহারকারী নিজে কোড বা বিস্তারিত চায়)।\n")
             }
             append("৩. কখনো 'হ্যাঁ, আমি জার্ভিস এআই, কী বলবেন বলুন' বা একই বাঁধা বুলি বারবার বলবে না। সরাসরি আসল উত্তর দাও।\n")
-            append("৪. আগের কথোপকথনের প্রসঙ্গ মনে রেখে উত্তর দাও।\n")
+            append("৪. আগের কথোপকথনের প্রসঙ্গ ও নিচের মেমরি নোটস মনে রেখে উত্তর দাও।\n")
             if (!isLiveVoice) {
-                append("৫. কোড চাইলে সংক্ষিপ্ত ```kotlin ... ``` ব্লক আর ২-৩ বাক্যে সহজ বাংলায় বুঝিয়ে বলবে।\n")
+                append("৫. কোড চাইলে সংক্ষিপ্ত ```kotlin ... ``` ব্লক আর ২-৩ বাক্যে সহজ ভাষায় বুঝিয়ে বলবে।\n")
             }
             append("৬. সততা: কোনো কোড নিজে রান বা টেস্ট করেছ বলে মিথ্যা দাবি করবে না, যদি না সংরক্ষিত নলেজ নোটে যাচাইকৃত লেখা থাকে।")
+            if (memoryNotesContext.isNotBlank()) {
+                append("\n\n[Persistent Memory Notes (jarvis_memory_notes.md)]\n")
+                append(memoryNotesContext.take(3500))
+                append("\n[End Memory Notes]")
+            }
         }
 
         fun sanitizeKeyFromMessage(raw: String): String {

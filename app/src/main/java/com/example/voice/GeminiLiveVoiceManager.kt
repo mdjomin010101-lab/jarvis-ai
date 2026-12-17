@@ -180,6 +180,7 @@ class GeminiLiveVoiceManager(
     private val assistantTurnTranscript = StringBuilder()
 
     private var historyProvider: (suspend () -> List<ChatMessageEntity>)? = null
+    private var memoryNotesProvider: (() -> String)? = null
     private var onTurnCompletedCallback: ((userText: String, assistantText: String) -> Unit)? = null
 
     private val minInputBufSize: Int by lazy {
@@ -215,9 +216,11 @@ class GeminiLiveVoiceManager(
 
     fun startSession(
         historyProvider: suspend () -> List<ChatMessageEntity>,
+        memoryNotesProvider: (() -> String)? = null,
         onTurnCompleted: (userText: String, assistantText: String) -> Unit
     ) {
         this.historyProvider = historyProvider
+        this.memoryNotesProvider = memoryNotesProvider
         this.onTurnCompletedCallback = onTurnCompleted
 
         val apiKeyResult = secureKeyStore.getApiKeyResult()
@@ -761,7 +764,10 @@ class GeminiLiveVoiceManager(
                     JSONArray().put(
                         JSONObject().put(
                             "text",
-                            GeminiDirectAiRepository.buildConversationalSystemPrompt(isLiveVoice = true)
+                            GeminiDirectAiRepository.buildConversationalSystemPrompt(
+                                isLiveVoice = true,
+                                memoryNotesContext = memoryNotesProvider?.invoke().orEmpty()
+                            )
                         )
                     )
                 )
