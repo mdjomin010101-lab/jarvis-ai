@@ -1,0 +1,648 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.data.local.ChatMessageEntity
+import com.example.ui.components.JarvisHudOrb
+import com.example.ui.components.MicRationaleDialog
+import com.example.ui.theme.JarvisCyan
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.voice.TtsStatus
+import com.example.voice.VoiceInputState
+
+@Composable
+fun AssistantScreen(
+    messages: List<ChatMessageEntity>,
+    voiceState: VoiceInputState,
+    ttsStatus: TtsStatus,
+    isGenerating: Boolean,
+    assistantError: String?,
+    hasApiKey: Boolean,
+    onOpenSettings: () -> Unit,
+    onStartVoice: () -> Unit,
+    onStopVoice: () -> Unit,
+    onClearVoiceError: () -> Unit,
+    onSendMessage: (String) -> Unit,
+    onSpeakMessage: (ChatMessageEntity) -> Unit,
+    onStopSpeaking: () -> Unit,
+    onClearError: () -> Unit,
+    onClearHistory: () -> Unit,
+    onShowMessage: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val listState = rememberLazyListState()
+
+    var inputText by remember { mutableStateOf("") }
+    var showMicRationale by remember { mutableStateOf(false) }
+    var showClearDialog by remember { mutableStateOf(false) }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onStartVoice()
+        } else {
+            onShowMessage("মাইক্রোফোন অনুমতি দেওয়া হয়নি। নিচে বাংলায় টাইপ করে কথা বলতে পারেন।")
+        }
+    }
+
+    fun handleOrbOrMicClick() {
+        when {
+            voiceState is VoiceInputState.Listening -> onStopVoice()
+            ttsStatus is TtsStatus.Speaking -> onStopSpeaking()
+            else -> {
+                val hasPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                if (hasPermission) {
+                    onStartVoice()
+                } else {
+                    showMicRationale = true
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    if (showMicRationale) {
+        MicRationaleDialog(
+            onConfirm = {
+                showMicRationale = false
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            },
+            onDismiss = { showMicRationale = false }
+        )
+    }
+
+    if (showClearDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearDialog = false },
+            title = { Text("ইতিহাস মুছে ফেলবেন?") },
+            text = { Text("সংরক্ষিত সব বাংলা কথোপকথন স্থায়ীভাবে মুছে যাবে।") },
+            confirmButton = {
+                Button(onClick = {
+                    showClearDialog = false
+                    onClearHistory()
+                }) {
+                    Text("মুছুন")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showClearDialog = false }) {
+                    Text("বাতিল")
+                }
+            }
+        )
+    }
+
+    val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .drawBehind {
+                val step = 48.dp.toPx()
+                var x = 0f
+                while (x < size.width) {
+                    drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
+                    x += step
+                }
+                var y = 0f
+                while (y < size.height) {
+                    drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                    y += step
+                }
+            },
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 840.dp)
+                .padding(horizontal = 16.dp)
+        ) {
+            // Top HUD status
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "J.A.R.V.I.S // বাংলা ভয়েস কোর",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    val ttsLabel = when (ttsStatus) {
+                        is TtsStatus.Ready -> "TTS: ${ttsStatus.localeLabel}"
+                        is TtsStatus.Speaking -> "TTS: সক্রিয়"
+                        is TtsStatus.Initializing -> "TTS: চালু হচ্ছে..."
+                        is TtsStatus.Error -> "TTS: ত্রুটি"
+                    }
+                    Text(
+                        text = ttsLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                IconButton(
+                    onClick = { showClearDialog = true },
+                    enabled = messages.isNotEmpty(),
+                    modifier = Modifier.testTag("clear_chat_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteSweep,
+                        contentDescription = "কথোপকথনের ইতিহাস মুছুন",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (!hasApiKey) {
+                Surface(
+                    onClick = onOpenSettings,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .testTag("missing_api_key_notice")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Settings-এ API Key দিন",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            val ttsWarning = (ttsStatus as? TtsStatus.Ready)?.warningMessage
+            val activeError = assistantError
+                ?: (voiceState as? VoiceInputState.Error)?.message
+                ?: (ttsStatus as? TtsStatus.Error)?.message
+                ?: ttsWarning
+
+            AnimatedVisibility(visible = activeError != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = activeError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                onClearError()
+                                onClearVoiceError()
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "সতর্কতা বন্ধ করুন",
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // JARVIS Core Orb
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                JarvisHudOrb(
+                    voiceState = voiceState,
+                    ttsStatus = ttsStatus,
+                    isGenerating = isGenerating,
+                    onOrbClick = ::handleOrbOrMicClick
+                )
+            }
+
+            // Conversation History
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                if (messages.isEmpty()) {
+                    EmptyAssistantView(onQuickPrompt = onSendMessage)
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(messages, key = { it.id }) { msg ->
+                            ChatMessageBubble(
+                                message = msg,
+                                isSpeakingThis = ttsStatus is TtsStatus.Speaking &&
+                                    ttsStatus.utteranceId == "msg_${msg.id}",
+                                onSpeak = { onSpeakMessage(msg) },
+                                onStopSpeak = onStopSpeaking,
+                                onCopyCode = { code ->
+                                    clipboard.setText(AnnotatedString(code))
+                                    onShowMessage("কোটলিন কোড কপি হয়েছে।")
+                                }
+                            )
+                        }
+                        if (isGenerating) {
+                            item(key = "loading_indicator") {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.padding(vertical = 6.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Text(
+                                        text = "জার্ভিস উত্তর প্রস্তুত করছে...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = JarvisCyan
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Input Dock
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = { inputText = it },
+                    placeholder = { Text("বাংলায় প্রশ্ন লিখুন বা মাইকে বলুন...") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (inputText.isNotBlank()) {
+                                onSendMessage(inputText)
+                                inputText = ""
+                            }
+                        }
+                    ),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("bangla_prompt_input")
+                )
+
+                Surface(
+                    onClick = ::handleOrbOrMicClick,
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (voiceState is VoiceInputState.Listening) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                    modifier = Modifier.testTag("mic_input_button")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (voiceState is VoiceInputState.Listening) {
+                                Icons.Rounded.Stop
+                            } else {
+                                Icons.Rounded.Mic
+                            },
+                            contentDescription = "বাংলা ভয়েস ইনপুট",
+                            tint = if (voiceState is VoiceInputState.Listening) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            },
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = {
+                        if (inputText.isNotBlank()) {
+                            onSendMessage(inputText)
+                            inputText = ""
+                        }
+                    },
+                    enabled = inputText.isNotBlank() && !isGenerating,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.testTag("send_prompt_button")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "বার্তা পাঠান",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyAssistantView(onQuickPrompt: (String) -> Unit) {
+    val starters = listOf(
+        "হ্যালো জার্ভিস, কেমন আছো?",
+        "কোটলিন করুটিন সহজ বাংলায় বোঝাও",
+        "জেটপ্যাক কম্পোজ স্টেট কীভাবে কাজ করে?"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(vertical = 12.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.AutoAwesome,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(34.dp)
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = "বাংলায় ভয়েস বা টেক্সট দিয়ে শুরু করুন",
+            style = MaterialTheme.typography.titleMedium
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "সব কথোপকথন লোকাল ডাটাবেজে সংরক্ষিত থাকে।",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            starters.forEach { prompt ->
+                AssistChip(
+                    onClick = { onQuickPrompt(prompt) },
+                    label = { Text(prompt, style = MaterialTheme.typography.bodySmall) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatMessageBubble(
+    message: ChatMessageEntity,
+    isSpeakingThis: Boolean,
+    onSpeak: () -> Unit,
+    onStopSpeak: () -> Unit,
+    onCopyCode: (String) -> Unit
+) {
+    val isUser = message.role == "user"
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(
+                containerColor = if (isUser) {
+                    MaterialTheme.colorScheme.secondaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainer
+                }
+            ),
+            border = if (isUser) null else BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+            ),
+            shape = RoundedCornerShape(
+                topStart = 18.dp,
+                topEnd = 18.dp,
+                bottomStart = if (isUser) 18.dp else 4.dp,
+                bottomEnd = if (isUser) 4.dp else 18.dp
+            ),
+            modifier = Modifier.widthIn(max = 560.dp)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isUser) "আপনি" else "J.A.R.V.I.S",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isUser) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        }
+                    )
+
+                    if (!isUser) {
+                        IconButton(
+                            onClick = { if (isSpeakingThis) onStopSpeak() else onSpeak() },
+                            modifier = Modifier.testTag("tts_replay_button_${message.id}")
+                        ) {
+                            Icon(
+                                imageVector = if (isSpeakingThis) {
+                                    Icons.Rounded.Stop
+                                } else {
+                                    Icons.AutoMirrored.Rounded.VolumeUp
+                                },
+                                contentDescription = if (isSpeakingThis) "পড়া থামান" else "বাংলায় শুনুন",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = message.text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isUser) {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+                )
+
+                if (!message.codeSnippet.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        shape = MaterialTheme.shapes.small,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "KOTLIN",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                IconButton(
+                                    onClick = { onCopyCode(message.codeSnippet) }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = "কোড কপি করুন",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = message.codeSnippet,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = JetBrainsMonoFontFamily
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
+                if (message.referencedNoteTitles.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "সংরক্ষিত নোট: ${message.referencedNoteTitles}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+            }
+        }
+    }
+}

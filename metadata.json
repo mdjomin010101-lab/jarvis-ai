@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis AI",
+  "description": "Bangla AI voice assistant and local developer knowledge system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,431 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import android.speech.tts.TextToSpeech
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import com.example.data.local.UserSettings
+import com.example.ui.theme.JarvisAmber
+import com.example.ui.theme.JarvisEmerald
+import com.example.voice.TtsStatus
+import kotlin.math.roundToInt
+
+@Composable
+fun SettingsScreen(
+    settings: UserSettings,
+    ttsStatus: TtsStatus,
+    isSpeechRecognizerAvailable: Boolean,
+    hasApiKey: Boolean,
+    onSaveApiKey: (String) -> Boolean,
+    onClearApiKey: () -> Unit,
+    onToggleDarkHud: (Boolean) -> Unit,
+    onToggleAutoSpeak: (Boolean) -> Unit,
+    onSpeechRateChange: (Float) -> Unit,
+    onToggleAskOnline: (Boolean) -> Unit,
+    onToggleAskExternal: (Boolean) -> Unit,
+    onClearChatHistory: () -> Unit,
+    onClearKnowledgeVault: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var apiKeyInput by remember { mutableStateOf("") }
+    var showApiKeyText by remember { mutableStateOf(false) }
+    var showTtsInstallPrompt by remember { mutableStateOf(false) }
+    var showClearNotesDialog by remember { mutableStateOf(false) }
+
+    if (showTtsInstallPrompt) {
+        AlertDialog(
+            onDismissRequest = { showTtsInstallPrompt = false },
+            title = { Text("বাহ্যিক সিস্টেম সেটিংস খুলবেন?") },
+            text = { Text("বাংলা ভয়েস ডেটা ইনস্টল বা আপডেট করতে অ্যান্ড্রয়েডের TTS সেটিংস অ্যাপ খুলতে চান?") },
+            confirmButton = {
+                Button(onClick = {
+                    showTtsInstallPrompt = false
+                    val intent = Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { context.startActivity(intent) }
+                }) {
+                    Text("খুলুন")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showTtsInstallPrompt = false }) {
+                    Text("বাতিল")
+                }
+            }
+        )
+    }
+
+    if (showClearNotesDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearNotesDialog = false },
+            title = { Text("সব নলেজ নোট মুছবেন?") },
+            text = { Text("লোকাল ভল্টে সংরক্ষিত সব লার্নিং নোট এবং কোড স্নিপেট স্থায়ীভাবে মুছে যাবে।") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showClearNotesDialog = false
+                        onClearKnowledgeVault()
+                    }
+                ) {
+                    Text("সব মুছুন")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showClearNotesDialog = false }) {
+                    Text("বাতিল")
+                }
+            }
+        )
+    }
+
+    Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 840.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = "সিস্টেম ও ভয়েস সেটিংস",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+
+            // Gemini API Key Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(
+                    1.dp,
+                    if (hasApiKey) JarvisEmerald.copy(alpha = 0.55f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Gemini API Key",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+
+                        Surface(
+                            color = if (hasApiKey) {
+                                JarvisEmerald.copy(alpha = 0.18f)
+                            } else {
+                                JarvisAmber.copy(alpha = 0.18f)
+                            },
+                            shape = MaterialTheme.shapes.extraSmall
+                        ) {
+                            Text(
+                                text = if (hasApiKey) "সংরক্ষিত" else "সেভ করা নেই",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (hasApiKey) JarvisEmerald else JarvisAmber,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "আপনার বিনামূল্যের Google AI Studio API Key এখানে পেস্ট করুন। এটি Android Keystore এনক্রিপশন দিয়ে নিরাপদভাবে শুধুমাত্র এই ফোনে সংরক্ষিত থাকে।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedTextField(
+                        value = apiKeyInput,
+                        onValueChange = { apiKeyInput = it },
+                        label = { Text("Gemini API Key") },
+                        placeholder = {
+                            Text(
+                                if (hasApiKey) "নতুন Key পরিবর্তন করতে এখানে পেস্ট করুন" else "আপনার Gemini API Key পেস্ট করুন"
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showApiKeyText) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showApiKeyText = !showApiKeyText }) {
+                                Icon(
+                                    imageVector = if (showApiKeyText) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = if (showApiKeyText) "Key লুকান" else "Key দেখুন"
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gemini_api_key_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                if (onSaveApiKey(apiKeyInput)) {
+                                    apiKeyInput = ""
+                                    showApiKeyText = false
+                                }
+                            },
+                            enabled = apiKeyInput.isNotBlank(),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("save_api_key_button")
+                        ) {
+                            Text("Save")
+                        }
+
+                        if (hasApiKey) {
+                            OutlinedButton(
+                                onClick = {
+                                    apiKeyInput = ""
+                                    onClearApiKey()
+                                },
+                                modifier = Modifier.testTag("clear_api_key_button")
+                            ) {
+                                Text("মুছুন")
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "মডেল নীতি: শুধুমাত্র বিনামূল্যের Gemini মডেল (gemini-4-hydrogen / gemini-3.5-flash-lite) ব্যবহৃত হয়।",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Voice & TTS Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("বাংলা ভয়েস ও TTS", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    Text(
+                        text = "ভয়েস ইনপুট সার্ভিস: ${if (isSpeechRecognizerAvailable) "উপলব্ধ (bn-BD)" else "পাওয়া যায়নি"}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    val ttsSummary = when (ttsStatus) {
+                        is TtsStatus.Ready -> "বাংলা TTS: ${ttsStatus.localeLabel} (${if (ttsStatus.isBanglaSupported) "সাপোর্টেড" else "ভয়েস ডেটা অনুপস্থিত"})"
+                        is TtsStatus.Speaking -> "বাংলা TTS: এখন বলছে"
+                        is TtsStatus.Initializing -> "বাংলা TTS: চালু হচ্ছে..."
+                        is TtsStatus.Error -> "বাংলা TTS ত্রুটি: ${ttsStatus.message}"
+                    }
+                    Text(text = ttsSummary, style = MaterialTheme.typography.bodySmall)
+
+                    SettingSwitchRow(
+                        title = "উত্তর স্বয়ংক্রিয়ভাবে বাংলায় পড়ে শোনান",
+                        checked = settings.autoSpeakReplies,
+                        onCheckedChange = onToggleAutoSpeak
+                    )
+
+                    Column {
+                        val speedLabel = ((settings.speechRate * 10).roundToInt() / 10.0)
+                        Text(
+                            text = "কথা বলার গতি: ${speedLabel}x",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Slider(
+                            value = settings.speechRate,
+                            onValueChange = onSpeechRateChange,
+                            valueRange = 0.6f..1.5f
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { showTtsInstallPrompt = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("সিস্টেম বাংলা TTS ভয়েস প্যাক সেটিংস")
+                    }
+                }
+            }
+
+            // Permissions & Privacy Card
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("অনুমতি ও ইন্টারফেস", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    SettingSwitchRow(
+                        title = "অনলাইন ডকস সার্চের আগে অনুমতি চাইবে",
+                        checked = settings.askBeforeOnlineSearch,
+                        onCheckedChange = onToggleAskOnline
+                    )
+
+                    SettingSwitchRow(
+                        title = "বাহ্যিক অ্যাপ বা ব্রাউজার খোলার আগে অনুমতি চাইবে",
+                        checked = settings.askBeforeExternalApp,
+                        onCheckedChange = onToggleAskExternal
+                    )
+
+                    SettingSwitchRow(
+                        title = "ডার্ক JARVIS HUD থিম",
+                        checked = settings.darkHudTheme,
+                        onCheckedChange = onToggleDarkHud
+                    )
+                }
+            }
+
+            // Local Storage Management
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.DeleteForever, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                        Text("লোকাল ডেটা ব্যবস্থাপনা", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onClearChatHistory,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_clear_chat")
+                        ) {
+                            Text("চ্যাট ইতিহাস মুছুন")
+                        }
+                        OutlinedButton(
+                            onClick = { showClearNotesDialog = true },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_clear_notes")
+                        ) {
+                            Text("নলেজ ভল্ট মুছুন")
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
+    }
+}

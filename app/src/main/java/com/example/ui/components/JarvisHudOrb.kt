@@ -1,0 +1,272 @@
+package com.example.ui.components
+
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.ui.theme.JarvisAmber
+import com.example.ui.theme.JarvisCyan
+import com.example.ui.theme.JarvisElectricBlue
+import com.example.voice.TtsStatus
+import com.example.voice.VoiceInputState
+
+@Composable
+fun JarvisHudOrb(
+    voiceState: VoiceInputState,
+    ttsStatus: TtsStatus,
+    isGenerating: Boolean,
+    onOrbClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isListening = voiceState is VoiceInputState.Listening
+    val isSpeaking = ttsStatus is TtsStatus.Speaking
+    val rms = (voiceState as? VoiceInputState.Listening)?.rmsDb ?: 0f
+
+    val infiniteTransition = rememberInfiniteTransition(label = "jarvis_hud_rings")
+    val outerAngle by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isListening || isGenerating) 4500 else 12000,
+                easing = LinearEasing
+            )
+        ),
+        label = "outer_angle"
+    )
+    val innerAngle by infiniteTransition.animateFloat(
+        initialValue = 360f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isListening || isSpeaking) 3200 else 9000,
+                easing = LinearEasing
+            )
+        ),
+        label = "inner_angle"
+    )
+    val pulse by infiniteTransition.animateFloat(
+        initialValue = 0.92f,
+        targetValue = 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulse"
+    )
+
+    val dynamicScale by animateFloatAsState(
+        targetValue = if (isListening) (1f + (rms / 30f)).coerceIn(1f, 1.25f) else 1f,
+        animationSpec = spring(),
+        label = "rms_scale"
+    )
+
+    val primaryGlow = when {
+        isListening -> JarvisCyan
+        isGenerating -> JarvisAmber
+        isSpeaking -> JarvisElectricBlue
+        else -> MaterialTheme.colorScheme.primary
+    }
+
+    val statusTitle = when {
+        isListening -> "শুনছি... বাংলায় বলুন"
+        isGenerating -> "চিন্তা করছি..."
+        isSpeaking -> "জার্ভিস বলছে..."
+        else -> "প্রস্তুত • কথা বলতে ট্যাপ করুন"
+    }
+
+    val statusCode = when {
+        isListening -> "RX // VOICE CAPTURE ACTIVE"
+        isGenerating -> "CORE // SYNTHESIZING"
+        isSpeaking -> "TX // BANGLA VOICE OUTPUT"
+        else -> "SYS // JARVIS BN-HUD STANDBY"
+    }
+
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(164.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onOrbClick)
+                .testTag("jarvis_voice_orb")
+                .semantics { contentDescription = statusTitle }
+        ) {
+            Canvas(modifier = Modifier.size(164.dp)) {
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val maxR = size.minDimension / 2f - 8f
+
+                // Radial HUD glow
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            primaryGlow.copy(alpha = if (isListening || isSpeaking) 0.34f else 0.18f),
+                            primaryGlow.copy(alpha = 0.05f),
+                            Color.Transparent
+                        ),
+                        center = center,
+                        radius = maxR * dynamicScale
+                    ),
+                    radius = maxR * dynamicScale,
+                    center = center
+                )
+
+                // Outer segmented telemetry ring
+                rotate(degrees = outerAngle, pivot = center) {
+                    val ringRadius = maxR * 0.94f
+                    val arcSize = Size(ringRadius * 2, ringRadius * 2)
+                    val topLeft = Offset(center.x - ringRadius, center.y - ringRadius)
+                    val segments = listOf(0f to 65f, 95f to 55f, 180f to 70f, 280f to 50f)
+                    segments.forEach { (start, sweep) ->
+                        drawArc(
+                            color = primaryGlow.copy(alpha = 0.72f),
+                            startAngle = start,
+                            sweepAngle = sweep,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = 3.5f, cap = StrokeCap.Round)
+                        )
+                    }
+                }
+
+                // Middle counter-rotating dashed arc
+                rotate(degrees = innerAngle, pivot = center) {
+                    val midRadius = maxR * 0.75f * (if (isListening) pulse else 1f)
+                    val arcSize = Size(midRadius * 2, midRadius * 2)
+                    val topLeft = Offset(center.x - midRadius, center.y - midRadius)
+                    for (i in 0 until 6) {
+                        drawArc(
+                            color = JarvisElectricBlue.copy(alpha = 0.65f),
+                            startAngle = i * 60f + 8f,
+                            sweepAngle = 36f,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = 2.5f, cap = StrokeCap.Round)
+                        )
+                    }
+                }
+
+                // Inner glowing ring
+                val coreRadius = maxR * 0.52f * dynamicScale
+                drawCircle(
+                    color = primaryGlow.copy(alpha = 0.85f),
+                    radius = coreRadius,
+                    center = center,
+                    style = Stroke(width = 3f)
+                )
+            }
+
+            // Center interactive core button visual
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(66.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                primaryGlow.copy(alpha = 0.30f),
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            )
+                        )
+                    )
+            ) {
+                Icon(
+                    imageVector = when {
+                        isListening -> Icons.Rounded.Stop
+                        isSpeaking -> Icons.Rounded.GraphicEq
+                        else -> Icons.Rounded.Mic
+                    },
+                    contentDescription = statusTitle,
+                    tint = primaryGlow,
+                    modifier = Modifier.size(30.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        Surface(
+            color = primaryGlow.copy(alpha = 0.12f),
+            shape = MaterialTheme.shapes.small
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = statusCode,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = primaryGlow
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Text(
+            text = statusTitle,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onBackground
+        )
+
+        val partial = (voiceState as? VoiceInputState.Listening)?.partialText.orEmpty()
+        if (partial.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "“$partial”",
+                style = MaterialTheme.typography.bodyMedium,
+                color = JarvisCyan
+            )
+        }
+    }
+}
