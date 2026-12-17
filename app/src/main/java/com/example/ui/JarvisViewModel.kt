@@ -224,11 +224,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         ttsManager.setSpeechRate(preferences.settings.value.speechRate)
+        ttsManager.externalAudioSuppressor = { isLiveChatActive() }
         ttsManager.setOnQueueIdleListener {
             viewModelScope.launch {
                 // Short acoustic tail guard before re-opening classic SpeechRecognizer mic
                 delay(240L)
-                voiceInputManager.resumeAfterAssistantOutput()
+                if (!isLiveChatActive()) {
+                    voiceInputManager.resumeAfterAssistantOutput()
+                }
             }
         }
         voiceInputManager.prewarm()
@@ -242,7 +245,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 postAssistantSystemNote(msg, speak = false)
             },
             onCompleted = { msg ->
-                postAssistantSystemNote(msg, speak = userSettings.value.autoSpeakReplies)
+                postAssistantSystemNote(msg, speak = canUseLocalTts())
             }
         )
 
@@ -414,14 +417,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         // Interrupt any prior generation/TTS cleanly
         activeGenerationJob?.cancel()
         ttsManager.stop()
-        voiceInputManager.pauseForAssistantOutput()
+        if (!isLiveChatActive()) {
+            voiceInputManager.pauseForAssistantOutput()
+        }
 
         _assistantError.value = null
         _streamingReplyText.value = ""
 
         activeGenerationJob = viewModelScope.launch {
             _isGenerating.value = true
-            val shouldSpeak = userSettings.value.autoSpeakReplies
+            val shouldSpeak = canUseLocalTts()
             val sentenceBuffer = StringBuilder()
             var insideCodeFence = false
             var ttsStarted = false
@@ -481,13 +486,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                     isSamplePlaceholder = false
                                 )
                             )
-                            if (shouldSpeak) {
+                            if (shouldSpeak && !isLiveChatActive()) {
                                 val remaining = sentenceBuffer.toString().trim()
                                 if (remaining.isNotBlank() && !remaining.contains("```")) {
                                     ttsManager.speakStreamSentence(remaining, "msg_$savedMsgId")
                                 }
                                 ttsManager.finishStreamedReply()
-                            } else {
+                            } else if (!isLiveChatActive()) {
                                 voiceInputManager.resumeAfterAssistantOutput()
                             }
                         }
@@ -514,7 +519,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                 if (!completed && _assistantError.value == null) {
                     if (ttsStarted) ttsManager.finishStreamedReply()
-                    voiceInputManager.resumeAfterAssistantOutput()
+                    if (!isLiveChatActive()) {
+                        voiceInputManager.resumeAfterAssistantOutput()
+                    }
                 }
             } catch (e: CancellationException) {
                 _streamingReplyText.value = ""
@@ -567,13 +574,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun speakMessage(message: ChatMessageEntity) {
+        if (isLiveChatActive()) {
+            ttsManager.stop()
+            return
+        }
         voiceInputManager.pauseForAssistantOutput()
         ttsManager.speak(message.text, utteranceId = "msg_${message.id}")
     }
 
     fun stopSpeaking() {
         ttsManager.stop()
-        voiceInputManager.resumeAfterAssistantOutput()
+        if (!isLiveChatActive()) {
+            voiceInputManager.resumeAfterAssistantOutput()
+        }
     }
 
     fun clearAssistantError() {
@@ -763,6 +776,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (!enabled) {
             liveVoiceManager.stopSession()
         } else {
+            ttsManager.stop()
             voiceInputManager.stopSession()
         }
         preferences.setLiveVoiceMode(enabled)
@@ -774,7 +788,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun setAskBeforeOnlineSearch(enabled: Boolean) = preferences.setAskBeforeOnlineSearch(enabled)
     fun setAskBeforeExternalApp(enabled: Boolean) = preferences.setAskBeforeExternalApp(enabled)
 
+    private fun isLiveChatActive(): Boolean {
+        val state = liveVoiceManager.state.value
+        return liveVoiceManager.isActive() ||
+            liveVoiceManager.isSpeaking() ||
+            (state !is LiveVoiceState.Idle && state !is LiveVoiceState.Error)
+    }
+
+    private fun canUseLocalTts(): Boolean {
+        return userSettings.value.autoSpeakReplies && !isLiveChatActive()
+    }
+
     private fun startLiveVoiceSessionWithMemory() {
+        activeGenerationJob?.cancel()
+        activeGenerationJob = null
+        _isGenerating.value = false
+        _streamingReplyText.value = ""
+        voiceInputManager.stopSession()
+        ttsManager.stop()
+
         liveVoiceManager.startSession(
             historyProvider = { repository.getAllMessagesOnce() },
             memoryNotesProvider = { memoryNotesManager.readNotesBeforeTask(maxChars = 2500) },
@@ -979,7 +1011,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     "এই মুহূর্তে পজ করা কোনো কাজ নেই। চাইলে HTML, CSS, JavaScript শেখা শুরু করতে বলতে পারেন।"
                 }
-                postAssistantSystemNote(reply, speak = userSettings.value.autoSpeakReplies)
+                postAssistantSystemNote(reply, speak = canUseLocalTts())
             }
             return true
         }
@@ -1022,7 +1054,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 autonomousLearner.startCourse(openBrowser = openBrowser, restartFromBeginning = false)
                 postAssistantSystemNote(
                     "ঠিক আছে! আমি `jarvis_memory_notes.md` পড়ে নিয়ে HTML, CSS এবং JavaScript শেখা শুরু করছি (প্রয়োজনে ব্রাউজার খুলে)। ১টি কোর্স সম্পূর্ণ শেষ হলে থেমে আপনাকে জানাব।",
-                    speak = userSettings.value.autoSpeakReplies
+                    speak = canUseLocalTts()
                 )
             }
             return true
@@ -1124,7 +1156,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (res.message.contains("অ্যাপ:") || res.message.contains("[বাটন]")) {
                 _screenSummary.value = res.message
             }
-            postAssistantSystemNote(res.message, speak = userSettings.value.autoSpeakReplies)
+            postAssistantSystemNote(res.message, speak = canUseLocalTts())
         }
     }
 
@@ -1148,7 +1180,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     isSamplePlaceholder = false
                 )
             )
-            if (speak) {
+            if (speak && !isLiveChatActive()) {
                 voiceInputManager.pauseForAssistantOutput()
                 ttsManager.speak(text, utteranceId = "agent_$id")
             }
@@ -1222,7 +1254,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             memoryNotesManager.readNotesBeforeTask()
             val msg = "আপনার \"${built.title}\" ওয়েব অ্যাপ/গেম তৈরি হয়ে গেছে!\nব্রাউজারে খেলতে বা দেখতে নিচের লিংক ওপেন করুন:\n${built.url}"
             _snackbarMessage.value = "তৈরি সম্পন্ন: ${built.title}"
-            postAssistantSystemNote(msg, speak = userSettings.value.autoSpeakReplies)
+            postAssistantSystemNote(msg, speak = canUseLocalTts())
         }.onFailure { err ->
             val msg = err.localizedMessage ?: "ওয়েব প্রজেক্ট তৈরি করা যায়নি।"
             diagnosticsMonitor.reportProblem(
@@ -1258,7 +1290,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     val linkPart = if (result.linkUrl.isNotBlank()) "\n${result.linkUrl}" else ""
                     val msg = "${result.message}\n${result.simpleSummary}$linkPart"
                     _snackbarMessage.value = result.message
-                    postAssistantSystemNote(msg, speak = userSettings.value.autoSpeakReplies)
+                    postAssistantSystemNote(msg, speak = canUseLocalTts())
                 }
                 is MaintenanceStatus.Failed -> {
                     _snackbarMessage.value = result.message
@@ -1302,7 +1334,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     val linkPart = if (result.linkUrl.isNotBlank()) "\n${result.linkUrl}" else ""
                     val msg = "${result.message}\n${result.simpleSummary}$linkPart"
                     _snackbarMessage.value = result.message
-                    postAssistantSystemNote(msg, speak = userSettings.value.autoSpeakReplies)
+                    postAssistantSystemNote(msg, speak = canUseLocalTts())
                 }
                 is MaintenanceStatus.Failed -> {
                     _snackbarMessage.value = result.message
@@ -1366,7 +1398,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     val linkPart = if (result.linkUrl.isNotBlank()) "\n${result.linkUrl}" else ""
                     val msg = "${result.message}\n${result.simpleSummary}$linkPart"
                     _snackbarMessage.value = result.message
-                    postAssistantSystemNote(msg, speak = userSettings.value.autoSpeakReplies)
+                    postAssistantSystemNote(msg, speak = canUseLocalTts())
                 }
                 is MaintenanceStatus.Failed -> {
                     _snackbarMessage.value = result.message

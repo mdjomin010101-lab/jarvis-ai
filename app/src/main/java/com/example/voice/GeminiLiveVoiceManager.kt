@@ -764,10 +764,7 @@ class GeminiLiveVoiceManager(
                     JSONArray().put(
                         JSONObject().put(
                             "text",
-                            GeminiDirectAiRepository.buildConversationalSystemPrompt(
-                                isLiveVoice = true,
-                                memoryNotesContext = memoryNotesProvider?.invoke().orEmpty()
-                            )
+                            GeminiDirectAiRepository.LIVE_CHAT_SYSTEM_INSTRUCTION
                         )
                     )
                 )
@@ -794,14 +791,37 @@ class GeminiLiveVoiceManager(
 
     private suspend fun seedHistoryIntoSession(webSocket: WebSocket) {
         val provider = historyProvider ?: return
+        val memoryNotes = memoryNotesProvider?.invoke().orEmpty().trim()
         val recent = runCatching { provider.invoke() }.getOrDefault(emptyList())
             .filter { !it.isSamplePlaceholder && it.text.isNotBlank() }
             .takeLast(10)
 
-        if (recent.isEmpty()) return
+        if (recent.isEmpty() && memoryNotes.isBlank()) return
 
         val turns = JSONArray()
         var lastRole: String? = null
+        if (memoryNotes.isNotBlank()) {
+            turns.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put(
+                        "parts",
+                        JSONArray().put(
+                            JSONObject().put(
+                                "text",
+                                "[Persistent Memory Notes (jarvis_memory_notes.md)]\n${memoryNotes.take(2500)}"
+                            )
+                        )
+                    )
+            )
+            turns.put(
+                JSONObject()
+                    .put("role", "model")
+                    .put("parts", JSONArray().put(JSONObject().put("text", "ঠিক আছে, নোটগুলো মনে রেখেছি।")))
+            )
+            lastRole = "model"
+        }
+
         for (msg in recent) {
             val role = if (msg.role == "user") "user" else "model"
             if (turns.length() == 0 && role != "user") continue

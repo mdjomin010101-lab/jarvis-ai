@@ -31,6 +31,7 @@ class BanglaTtsManager(context: Context) {
     private val pendingUtterances = AtomicInteger(0)
     private var streamCompleted = true
     private var onQueueIdleCallback: (() -> Unit)? = null
+    var externalAudioSuppressor: (() -> Boolean)? = null
 
     init {
         tts = TextToSpeech(context.applicationContext) { initStatus ->
@@ -122,10 +123,14 @@ class BanglaTtsManager(context: Context) {
     fun beginStreamedReply() {
         tts?.stop()
         pendingUtterances.set(0)
-        streamCompleted = false
+        streamCompleted = externalAudioSuppressor?.invoke() == true
     }
 
     fun speakStreamSentence(sentence: String, messageKey: String) {
+        if (externalAudioSuppressor?.invoke() == true) {
+            stop()
+            return
+        }
         val engine = tts ?: return
         val cleanText = cleanForSpeech(sentence)
         if (cleanText.isBlank()) return
@@ -146,6 +151,10 @@ class BanglaTtsManager(context: Context) {
 
     fun finishStreamedReply() {
         streamCompleted = true
+        if (externalAudioSuppressor?.invoke() == true) {
+            stop()
+            return
+        }
         if (pendingUtterances.get() <= 0) {
             pendingUtterances.set(0)
             readyState?.let { _status.value = it }
@@ -154,6 +163,10 @@ class BanglaTtsManager(context: Context) {
     }
 
     fun speak(rawText: String, utteranceId: String = "jarvis_${System.currentTimeMillis()}") {
+        if (externalAudioSuppressor?.invoke() == true) {
+            stop()
+            return
+        }
         val engine = tts
         if (engine == null) {
             _status.value = TtsStatus.Error("TTS ইঞ্জিন প্রস্তুত নয়।")
