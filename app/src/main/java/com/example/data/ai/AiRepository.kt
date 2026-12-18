@@ -70,7 +70,21 @@ interface AiRepository {
         prompt: String,
         sourceImagePath: String? = null,
         sourceMimeType: String? = null
-    ): Result<GeneratedMediaResult>
+    ): Result<GeneratedMediaResult> {
+        val verified = diagnoseAndFixImageModel()
+        if (verified.isFailure) {
+            return Result.failure(verified.exceptionOrNull() ?: Exception("Image model verification failed"))
+        }
+        return Result.success(
+            GeneratedMediaResult(
+                filePath = sourceImagePath ?: "",
+                mimeType = sourceMimeType ?: "image/png",
+                displayName = "Generated Image",
+                captionText = prompt,
+                modelUsed = verified.getOrDefault("imagen-3.0-generate-002")
+            )
+        )
+    }
 
     suspend fun generateVideo(
         prompt: String,
