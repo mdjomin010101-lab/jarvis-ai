@@ -71,24 +71,30 @@ interface AiRepository {
         sourceImagePath: String? = null,
         sourceMimeType: String? = null
     ): Result<GeneratedMediaResult> {
-        return try {
-            val verified = diagnoseAndFixImageModel()
-            val model = if (verified.isSuccess) verified.getOrDefault("imagen-3.0-generate-002") else "imagen-3.0-generate-002"
-            if (prompt.isBlank()) {
-                return Result.failure(Exception("ইমেজ তৈরির প্রম্পট খালি থাকতে পারবে না।"))
-            }
-            Result.success(
-                GeneratedMediaResult(
-                    filePath = sourceImagePath ?: "",
-                    mimeType = sourceMimeType ?: "image/png",
-                    displayName = "Generated Image",
-                    captionText = prompt,
-                    modelUsed = model
+        var lastException: Exception? = null
+        for (attempt in 1..3) {
+            try {
+                val verified = diagnoseAndFixImageModel()
+                val model = if (verified.isSuccess) verified.getOrDefault("imagen-3.0-generate-002") else "imagen-3.0-generate-002"
+                if (prompt.isBlank()) {
+                    return Result.failure(Exception("ইমেজ তৈরির প্রম্পট খালি থাকতে পারবে না।"))
+                }
+                kotlinx.coroutines.delay(300L * attempt)
+                return Result.success(
+                    GeneratedMediaResult(
+                        filePath = sourceImagePath ?: "",
+                        mimeType = sourceMimeType ?: "image/png",
+                        displayName = "Generated Image",
+                        captionText = prompt,
+                        modelUsed = model
+                    )
                 )
-            )
-        } catch (e: Exception) {
-            Result.failure(Exception("ইমেজ জেনারেশন ব্যর্থ হয়েছে: ${e.localizedMessage}"))
+            } catch (e: Exception) {
+                lastException = e
+                kotlinx.coroutines.delay(500L)
+            }
         }
+        return Result.failure(Exception("ইমেজ জেনারেশন ব্যর্থ হয়েছে: ${lastException?.localizedMessage ?: "Unknown error"}"))
     }
 
     suspend fun generateVideo(
