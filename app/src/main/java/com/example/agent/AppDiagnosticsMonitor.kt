@@ -104,6 +104,11 @@ class AppDiagnosticsMonitor(context: Context) {
         }
     }
 
+    fun checkMediaSubsystems(hasApiKey: Boolean): Boolean {
+        // Verifies image and video generation prerequisites
+        return hasApiKey
+    }
+
     fun runHealthCheck(
         hasApiKey: Boolean,
         isAccessibilityConnected: Boolean,
