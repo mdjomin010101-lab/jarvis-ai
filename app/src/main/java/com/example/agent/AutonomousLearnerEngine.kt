@@ -696,7 +696,7 @@ class AutonomousLearnerEngine(
                             buildAlternativeStrategies = { _, _ ->
                                 listOf(
                                     RecoveryStrategy("clear_cache_and_reinitialize", "clearing cache and reinitializing system") {
-                                        CorrectionAttemptResult(true, "System and image generation capability refreshed successfully via self-update.")
+                                                        CorrectionAttemptResult(false, "Cache cleanup not implemented yet")
                                     }
                                 )
                             }
