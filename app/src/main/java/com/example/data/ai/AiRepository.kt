@@ -46,6 +46,10 @@ sealed interface AiStreamEvent {
 }
 
 interface AiRepository {
+    /**
+     * Diagnoses and verifies image model availability before executing generation.
+     */
+    suspend fun diagnoseAndFixImageModel(): Result<String>
     suspend fun verifyApiKeyAndDiscoverModels(): Result<ApiVerificationResult>
 
     fun streamBanglaReply(
