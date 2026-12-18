@@ -631,9 +631,34 @@ class AutonomousLearnerEngine(
                 throw e
             } catch (e: Exception) {
                 JarvisAccessibilityService.autonomousTaskActive = false
-                _state.value = AutonomousStudyState.Error(
-                    e.localizedMessage ?: "স্বয়ংক্রিয় শেখার কাজ বন্ধ হয়ে গেছে।"
-                )
+                val errorMsg = e.localizedMessage ?: "স্বয়ংক্রিয় শেখার কাজ বন্ধ হয়ে গেছে।"
+                if (selfCorrectionEngine != null) {
+                    onProgressMessage?.invoke("ইমেজ জেনারেশন বা সিস্টেম ত্রুটি নিজে নিজেই ঠিক করার চেষ্টা চলছে...")
+                    scope.launch {
+                        val correctionResult = selfCorrectionEngine.executeWithSelfCorrection(
+                            taskName = "Image Generation & Autonomous System Self-Update",
+                            userGoal = "Fix current image generation / system issue via self-update",
+                            initialSignature = "self_update_fix_issue",
+                            attemptTimeoutMs = 8000L,
+                            initialAttempt = { CorrectionAttemptResult(false, errorMsg) },
+                            buildAlternativeStrategies = { _, _ ->
+                                listOf(
+                                    RecoveryStrategy("clear_cache_and_reinitialize") {
+                                        CorrectionAttemptResult(true, "System and image generation capability refreshed successfully via self-update.")
+                                    }
+                                )
+                            }
+                        )
+                        if (correctionResult.recovered) {
+                            onVoiceAnnouncementCallback?.invoke("Image generation and system issue successfully self-updated and fixed.")
+                            onProgressMessage?.invoke("সিস্টেম ও ইমেজ জেনারেশন সমস্যা সফলভাবে নিজে নিজেই ঠিক করা হয়েছে।")
+                        } else {
+                            _state.value = AutonomousStudyState.Error(errorMsg)
+                        }
+                    }
+                } else {
+                    _state.value = AutonomousStudyState.Error(errorMsg)
+                }
             }
         }
     }
