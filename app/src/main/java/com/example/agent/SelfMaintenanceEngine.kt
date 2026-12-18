@@ -1430,6 +1430,7 @@ class SelfMaintenanceEngine(
     }
 
     suspend fun executeVerifiedSelfUpdateNow(description: String): Result<String> = withContext(Dispatchers.IO) {
+        memoryNotesManager.appendOwnerDecision("Verified self-update and integrity check requested: $description", approved = true)
         val apiKey = secureKeyStore.getApiKeyResult().getOrNull()
             ?: return@withContext Result.failure(Exception("Gemini API key missing for self-update verification"))
         val target = localWorkspaceDir?.let { LocalDirectoryCodeTarget(it) }
