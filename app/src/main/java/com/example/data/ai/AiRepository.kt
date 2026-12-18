@@ -50,6 +50,7 @@ interface AiRepository {
      * Diagnoses and verifies image model availability before executing generation.
      */
     suspend fun diagnoseAndFixImageModel(): Result<String>
+    suspend fun autoDiagnoseAndRepairAiSystem(): Result<String>
     suspend fun verifyImageGenerationCapabilities(): Result<Boolean>
     suspend fun verifyApiKeyAndDiscoverModels(): Result<ApiVerificationResult>
 
