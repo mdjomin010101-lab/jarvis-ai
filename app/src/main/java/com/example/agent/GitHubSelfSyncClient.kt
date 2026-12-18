@@ -447,11 +447,11 @@ class GitHubSelfSyncClient(
                                 ""
                             }
                             val reasonText = buildString {
-                                append("GitHub Actions build failed (conclusion: ${conclusion.ifBlank { "failure" }}).")
+                                append("GitHub Actions বিল্ড ব্যর্থ হয়েছে (conclusion: ${conclusion.ifBlank { "failure" }})।")
                                 if (detail.isNotBlank()) {
-                                    append(" Detail: $detail")
+                                    append(" বিস্তারিত: $detail")
                                 }
-                                append(" Your backup branch is preserved.")
+                                append(" আপনার ব্যাকআপ ব্রাঞ্চ সংরক্ষিত আছে।")
                             }
                             CiBuildVerification(
                                 verified = false,
