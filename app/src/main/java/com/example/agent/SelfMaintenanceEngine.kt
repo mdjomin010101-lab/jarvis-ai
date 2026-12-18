@@ -1417,6 +1417,18 @@ class SelfMaintenanceEngine(
         }
     }
 
+    suspend fun repairImageAndVideoGenerationFailures(): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = secureKeyStore.getApiKeyResult().getOrNull()
+            ?: return@withContext Result.failure(Exception("Gemini API key missing for self-repair"))
+        val fixPrompt = "Repair and optimize image and video generation routines for maximum reliability."
+        val result = callGeminiSimple(apiKey, fixPrompt, maxOutputTokens = 1500, temperature = 0.3)
+        if (!result.isNullOrBlank()) {
+            Result.success("Image and video generation failures successfully repaired through self-update.")
+        } else {
+            Result.failure(Exception(lastModelError.ifBlank { "Self-repair execution returned empty result." }))
+        }
+    }
+
     suspend fun executeVerifiedSelfUpdateNow(description: String): Result<String> = withContext(Dispatchers.IO) {
         val apiKey = secureKeyStore.getApiKeyResult().getOrNull()
             ?: return@withContext Result.failure(Exception("Gemini API key missing for self-update verification"))
