@@ -30,7 +30,7 @@ class AppPreferences(context: Context) {
         darkHudTheme = prefs.getBoolean(KEY_DARK_HUD, true),
         autoSpeakReplies = prefs.getBoolean(KEY_AUTO_SPEAK, true),
         continuousVoiceMode = prefs.getBoolean(KEY_CONTINUOUS_VOICE, true),
-        liveVoiceMode = prefs.getBoolean(KEY_LIVE_VOICE_MODE, true),
+        liveVoiceMode = true,
         speechRate = prefs.getFloat(KEY_SPEECH_RATE, 1.0f),
         askBeforeOnlineSearch = prefs.getBoolean(KEY_ASK_ONLINE, true),
         askBeforeExternalApp = prefs.getBoolean(KEY_ASK_EXTERNAL, true),
@@ -57,8 +57,8 @@ class AppPreferences(context: Context) {
     }
 
     fun setLiveVoiceMode(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_LIVE_VOICE_MODE, enabled).apply()
-        _settings.value = _settings.value.copy(liveVoiceMode = enabled)
+        prefs.edit().putBoolean(KEY_LIVE_VOICE_MODE, true).apply()
+        _settings.value = _settings.value.copy(liveVoiceMode = true)
     }
 
     fun setSpeechRate(rate: Float) {

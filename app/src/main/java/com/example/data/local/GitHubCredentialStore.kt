@@ -20,6 +20,9 @@ data class GitHubRepoConfig(
     val branch: String = "main",
     val hasToken: Boolean = false
 ) {
+    val hasRepoTarget: Boolean
+        get() = owner.isNotBlank() && repo.isNotBlank()
+
     val isConfigured: Boolean
         get() = owner.isNotBlank() && repo.isNotBlank() && hasToken
 }

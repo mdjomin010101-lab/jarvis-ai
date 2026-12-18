@@ -37,6 +37,7 @@ class BanglaVoiceInputManager(private val context: Context) {
     private var continuousMode = true
     private var consecutiveNetworkErrors = 0
     private var onResultCallback: ((String) -> Unit)? = null
+    private var onPartialResultCallback: ((String) -> Unit)? = null
 
     private val preparedIntent: Intent by lazy {
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -45,8 +46,8 @@ class BanglaVoiceInputManager(private val context: Context) {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "বাংলায় বলুন...")
         }
     }
@@ -75,7 +76,11 @@ class BanglaVoiceInputManager(private val context: Context) {
         }
     }
 
-    fun startSession(continuous: Boolean, onFinalResult: (String) -> Unit) {
+    fun startSession(
+        continuous: Boolean,
+        onPartialResult: ((String) -> Unit)? = null,
+        onFinalResult: (String) -> Unit
+    ) {
         if (!isAvailable()) {
             _state.value = VoiceInputState.Error(
                 "এই ডিভাইসে স্পিচ রিকগনিশন সার্ভিস পাওয়া যায়নি। আপনি নিচে বাংলায় টাইপ করতে পারেন।"
@@ -85,6 +90,7 @@ class BanglaVoiceInputManager(private val context: Context) {
 
         runOnMain {
             mainHandler.removeCallbacks(restartRunnable)
+            onPartialResultCallback = onPartialResult
             onResultCallback = onFinalResult
             continuousMode = continuous
             keepSessionAlive = true
@@ -326,10 +332,12 @@ class BanglaVoiceInputManager(private val context: Context) {
                 val partial = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
+                    ?.trim()
                     .orEmpty()
                 val current = _state.value
                 if (current is VoiceInputState.Listening && partial.isNotBlank()) {
                     _state.value = current.copy(partialText = partial)
+                    onPartialResultCallback?.invoke(partial)
                 }
             }
 

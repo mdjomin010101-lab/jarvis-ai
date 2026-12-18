@@ -647,5 +647,596 @@ class ExampleRobolectricTest {
         engine.destroy()
         registryFile.delete()
     }
+
+    @Test
+    fun `registered tools, identity, fast VAD, and zero thinking appear in REST and Live Chat payloads`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = AppPreferences(context)
+        val keyStore = SecureKeyStore(context)
+
+        // 1. All 8 tools declared cleanly
+        val toolsArray = com.example.data.ai.JarvisModelTools.buildGeminiToolsArray()
+        assertEquals(1, toolsArray.length())
+        val decls = toolsArray.getJSONObject(0).getJSONArray("functionDeclarations")
+        val declaredNames = (0 until decls.length()).map { decls.getJSONObject(it).getString("name") }
+        assertTrue(declaredNames.containsAll(com.example.data.ai.JarvisModelTools.ALL_TOOL_NAMES))
+
+        // 2. REST request payload includes tools and IDENTITY at top
+        val repo = com.example.data.ai.GeminiDirectAiRepository(keyStore, prefs)
+        val reqJson = repo.buildRequestJson(
+            userQuery = "Edit this photo",
+            history = emptyList(),
+            matchedNotes = emptyList(),
+            includeTools = true
+        )
+        assertTrue(reqJson.has("tools"))
+        val sysText = reqJson.getJSONObject("system_instruction")
+            .getJSONArray("parts")
+            .getJSONObject(0)
+            .getString("text")
+        assertTrue(sysText.startsWith(com.example.data.ai.GeminiDirectAiRepository.PERMANENT_IDENTITY_BLOCK))
+        assertTrue(sysText.contains(com.example.data.ai.JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE))
+
+        // 3. Google Live Chat setup payload includes tools, IDENTITY, tools directive, zero thinking, and ultra-fast VAD
+        val liveManager = com.example.voice.GeminiLiveVoiceManager(context, keyStore, prefs)
+        val liveSetupRaw = liveManager.buildSetupPayloadJson(
+            modelId = "gemini-2.5-flash-native-audio-latest",
+            handle = null,
+            minimal = false
+        )
+        val setup = JSONObject(liveSetupRaw).getJSONObject("setup")
+        assertEquals("models/gemini-2.5-flash-native-audio-latest", setup.getString("model"))
+        assertTrue(setup.has("tools"))
+        val genCfg = setup.getJSONObject("generationConfig")
+        assertEquals(0, genCfg.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+        assertTrue(setup.has("realtimeInputConfig"))
+        val vad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
+        assertEquals(80, vad.getInt("prefixPaddingMs"))
+        assertEquals(150, vad.getInt("silenceDurationMs"))
+        val liveSys = setup.getJSONObject("systemInstruction")
+            .getJSONArray("parts")
+            .getJSONObject(0)
+            .getString("text")
+        assertTrue(liveSys.startsWith(com.example.data.ai.GeminiDirectAiRepository.PERMANENT_IDENTITY_BLOCK))
+        assertTrue(liveSys.contains(com.example.data.ai.JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE))
+        assertTrue(liveSys.contains("ultra-short"))
+        liveManager.destroy()
+    }
+
+    @Test
+    fun `self update never says finished without writable code, rejects fake stubs on read-back, and passes after fixing real kotlin edit`(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = AppPreferences(context)
+        val keyStore = SecureKeyStore(context)
+        val ghStore = com.example.data.local.GitHubCredentialStore(context)
+        ghStore.clearConfig()
+        val memory = MemoryNotesManager(context)
+        val diag = AppDiagnosticsMonitor(context)
+        val corr = SelfCorrectionEngine(context, keyStore, prefs, fastDiagnoser = { _, _, err, _ -> err })
+
+        // 1. No GitHub config & no local workspace -> MUST NOT say "Update finished."; MUST say "I could not add this"
+        val noTargetEngine = SelfMaintenanceEngine(
+            context = context,
+            secureKeyStore = keyStore,
+            preferences = prefs,
+            gitHubStore = ghStore,
+            memoryNotesManager = memory,
+            diagnosticsMonitor = diag
+        )
+        val noTargetOutcome = noTargetEngine.executeApprovedSelfUpdateWithRecovery(
+            updateDescription = "Add a battery helper function",
+            correctionEngine = corr
+        )
+        assertFalse(noTargetOutcome.recovered)
+        assertTrue(noTargetOutcome.spokenMessage.startsWith("I could not add this"))
+        assertTrue(noTargetEngine.status.value is com.example.agent.MaintenanceStatus.Failed)
+
+        // 2. Real writable workspace: first attempt writes only a comment/TODO stub (or fails read-back check),
+        //    retry fixes it by writing a real working function, re-reading the file verifies it exists, ONLY then says "Update finished."
+        val workspaceRoot = File(context.filesDir, "test_ws_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val helperFile = File(workspaceRoot, "app/src/main/java/com/example/agent/SampleFeatureHelper.kt").apply {
+                parentFile?.mkdirs()
+                writeText(
+                    """
+                    package com.example.agent
+
+                    object SampleFeatureHelper {
+                        fun ping(): String = "pong"
+                    }
+                    """.trimIndent(),
+                    Charsets.UTF_8
+                )
+            }
+
+            var editCallCount = 0
+            val realEngine = SelfMaintenanceEngine(
+                context = context,
+                secureKeyStore = keyStore,
+                preferences = prefs,
+                gitHubStore = ghStore,
+                memoryNotesManager = memory,
+                diagnosticsMonitor = diag,
+                localWorkspaceDir = workspaceRoot,
+                modelCaller = { prompt, _, _ ->
+                    when {
+                        prompt.contains("Choose the ONE best Kotlin file") ->
+                            "app/src/main/java/com/example/agent/SampleFeatureHelper.kt"
+                        prompt.contains("Verify strictly whether the requested feature was ACTUALLY added") -> {
+                            if (prompt.contains("batteryLabel")) {
+                                """{"present":true,"verifiedSymbols":["batteryLabel"],"reason":"batteryLabel helper verified in file"}"""
+                            } else {
+                                """{"present":false,"verifiedSymbols":[],"reason":"Only comment/stub added, missing real function"}"""
+                            }
+                        }
+                        else -> {
+                            editCallCount++
+                            if (editCallCount == 1) {
+                                // First attempt only adds a fake comment + TODO stub -> MUST be rejected!
+                                """{"simpleSummary":"Added stub","edits":[{"search":"    fun ping(): String = \"pong\"","replace":"    fun ping(): String = \"pong\"\n    fun fakeStub() = TODO(\"later\")"}]}"""
+                            } else {
+                                // Retry writes a real working Kotlin function -> MUST pass read-back check!
+                                """{"simpleSummary":"Added batteryLabel(pct) helper","edits":[{"search":"    fun ping(): String = \"pong\"","replace":"    fun ping(): String = \"pong\"\n    fun batteryLabel(pct: Int): String = if (pct <= 15) \"Low\" else \"OK\""}]}"""
+                            }
+                        }
+                    }
+                }
+            )
+
+            // Also verify comment-only update is ALWAYS rejected with "I could not add this"
+            val commentOnlyEngine = SelfMaintenanceEngine(
+                context = context,
+                secureKeyStore = keyStore,
+                preferences = prefs,
+                gitHubStore = ghStore,
+                memoryNotesManager = memory,
+                diagnosticsMonitor = diag,
+                localWorkspaceDir = workspaceRoot,
+                modelCaller = { prompt, _, _ ->
+                    when {
+                        prompt.contains("Choose the ONE best Kotlin file") ->
+                            "app/src/main/java/com/example/agent/SampleFeatureHelper.kt"
+                        prompt.contains("Verify strictly") ->
+                            """{"present":false,"verifiedSymbols":[],"reason":"Only comment found"}"""
+                        else ->
+                            """{"simpleSummary":"Comment","edits":[{"search":"    fun ping(): String = \"pong\"","replace":"    fun ping(): String = \"pong\"\n    // fake update comment"}]}"""
+                    }
+                }
+            )
+            val commentFail = commentOnlyEngine.executeApprovedSelfUpdate("Add stopwatch timer")
+            assertTrue(commentFail is com.example.agent.MaintenanceStatus.Failed)
+            assertTrue((commentFail as com.example.agent.MaintenanceStatus.Failed).message.startsWith("I could not add this"))
+
+            // Reset file after comment-only check didn't pass semantic/exec check (note: comment-only was saved then rejected or failed pre-check)
+            helperFile.writeText(
+                """
+                package com.example.agent
+
+                object SampleFeatureHelper {
+                    fun ping(): String = "pong"
+                }
+                """.trimIndent(),
+                Charsets.UTF_8
+            )
+
+            // Now run real self-update with recovery: attempt 1 TODO stub is rejected, retry adds real batteryLabel and verifies on read-back!
+            val realOutcome = realEngine.executeApprovedSelfUpdateWithRecovery(
+                updateDescription = "Add batteryLabel function returning Low or OK",
+                correctionEngine = corr
+            )
+            assertTrue("Expected recovery after stub rejection: ${realOutcome.spokenMessage}", realOutcome.recovered)
+            val finished = realOutcome.finalValue
+            assertNotNull(finished)
+            assertEquals("Update finished.", finished!!.message)
+            assertEquals("app/src/main/java/com/example/agent/SampleFeatureHelper.kt", finished.targetFile)
+            assertTrue(finished.verifiedSymbols.contains("batteryLabel"))
+
+            // Independently re-read actual file from disk to prove code really changed!
+            val diskContent = helperFile.readText(Charsets.UTF_8)
+            assertTrue(diskContent.contains("fun batteryLabel(pct: Int): String"))
+            assertTrue(realEngine.getLatestVerifiedAdditionsSummary().contains("batteryLabel"))
+        } finally {
+            workspaceRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `github self update reads back committed file from server and honors real ci result`(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = AppPreferences(context)
+        val keyStore = SecureKeyStore(context)
+        val ghStore = com.example.data.local.GitHubCredentialStore(context)
+        val memory = MemoryNotesManager(context)
+        val diag = AppDiagnosticsMonitor(context)
+
+        val initialKotlin = """
+            package com.example.agent
+
+            object GitHelper {
+                fun version(): Int = 1
+            }
+        """.trimIndent()
+        var currentFileContent = initialKotlin
+        var currentFileSha = "sha_v1"
+        var currentCommitSha = "commit_v1"
+        var getContentsCount = 0
+        var ciConclusion = "success"
+
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            fun reply(code: Int, jsonBody: String) {
+                val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(code, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+            when {
+                method == "GET" && path.endsWith("/git/ref/heads/main") ->
+                    reply(200, """{"object":{"sha":"$currentCommitSha"}}""")
+                method == "POST" && path.endsWith("/git/refs") ->
+                    reply(201, """{"ref":"refs/heads/backup"}""")
+                method == "GET" && path.endsWith("/git/trees/main") ->
+                    reply(200, """{"tree":[{"path":"app/src/main/java/com/example/agent/GitHelper.kt"}]}""")
+                method == "GET" && path.endsWith("/contents/app/src/main/java/com/example/agent/GitHelper.kt") -> {
+                    getContentsCount++
+                    val b64 = android.util.Base64.encodeToString(
+                        currentFileContent.toByteArray(Charsets.UTF_8),
+                        android.util.Base64.NO_WRAP
+                    )
+                    reply(200, """{"sha":"$currentFileSha","content":"$b64"}""")
+                }
+                method == "PUT" && path.endsWith("/contents/app/src/main/java/com/example/agent/GitHelper.kt") -> {
+                    val reqObj = JSONObject(ex.requestBody.bufferedReader().readText())
+                    val decoded = String(
+                        android.util.Base64.decode(reqObj.getString("content"), android.util.Base64.DEFAULT),
+                        Charsets.UTF_8
+                    )
+                    currentFileContent = decoded
+                    currentFileSha = "sha_v2"
+                    currentCommitSha = "commit_v2"
+                    reply(200, """{"commit":{"sha":"$currentCommitSha"}}""")
+                }
+                method == "GET" && path.endsWith("/actions/runs") -> {
+                    reply(
+                        200,
+                        """{"workflow_runs":[{"head_sha":"$currentCommitSha","status":"completed","conclusion":"$ciConclusion","html_url":"https://github.com/shakil/jarvis/actions/runs/99"}]}"""
+                    )
+                }
+                else -> reply(404, """{"message":"not found: $method $path"}""")
+            }
+        }
+        server.start()
+
+        try {
+            val ghCfg = com.example.data.local.GitHubRepoConfig(
+                owner = "shakil",
+                repo = "jarvis",
+                branch = "main",
+                hasToken = true
+            )
+            val port = server.address.port
+            val client = com.example.agent.GitHubSelfSyncClient(apiBaseUrl = "http://127.0.0.1:$port")
+            val engine = SelfMaintenanceEngine(
+                context = context,
+                secureKeyStore = keyStore,
+                preferences = prefs,
+                gitHubStore = ghStore,
+                memoryNotesManager = memory,
+                diagnosticsMonitor = diag,
+                gitHubClient = client,
+                modelCaller = { prompt, _, _ ->
+                    when {
+                        prompt.contains("Choose the ONE best Kotlin file") ->
+                            "app/src/main/java/com/example/agent/GitHelper.kt"
+                        prompt.contains("Verify strictly") ->
+                            """{"present":true,"verifiedSymbols":["formatBytesShort"],"reason":"formatBytesShort verified in GitHub read-back"}"""
+                        else ->
+                            """{"simpleSummary":"Added formatBytesShort","edits":[{"search":"    fun version(): Int = 1","replace":"    fun version(): Int = 1\n    fun formatBytesShort(b: Long): String = \"${'$'}b B\""}]}"""
+                    }
+                },
+                gitHubAuthProvider = { ghCfg to "ghp_testtoken123" }
+            )
+
+            val res = engine.executeApprovedSelfUpdate("Add formatBytesShort helper")
+            assertTrue("Expected Finished, got $res", res is com.example.agent.MaintenanceStatus.Finished)
+            val finished = res as com.example.agent.MaintenanceStatus.Finished
+            assertEquals("Update finished.", finished.message)
+            assertTrue(finished.verifiedSymbols.contains("formatBytesShort"))
+            // Critical check: GET contents MUST be called at least twice (before commit AND read-back after commit!)
+            assertTrue("Expected pre-edit read + post-commit read-back, got $getContentsCount", getContentsCount >= 2)
+            assertTrue(currentFileContent.contains("fun formatBytesShort(b: Long): String"))
+
+            // When CI fails, self-update MUST fail with "I could not add this"
+            ciConclusion = "failure"
+            val failEngine = SelfMaintenanceEngine(
+                context = context,
+                secureKeyStore = keyStore,
+                preferences = prefs,
+                gitHubStore = ghStore,
+                memoryNotesManager = memory,
+                diagnosticsMonitor = diag,
+                gitHubClient = client,
+                modelCaller = { prompt, _, _ ->
+                    when {
+                        prompt.contains("Choose the ONE best Kotlin file") ->
+                            "app/src/main/java/com/example/agent/GitHelper.kt"
+                        prompt.contains("Verify strictly") ->
+                            """{"present":true,"verifiedSymbols":["secondHelper"],"reason":"Present"}"""
+                        else ->
+                            """{"simpleSummary":"Added secondHelper","edits":[{"search":"    fun version(): Int = 1","replace":"    fun version(): Int = 1\n    fun secondHelper(): Int = 2"}]}"""
+                    }
+                },
+                gitHubAuthProvider = { ghCfg to "ghp_testtoken123" }
+            )
+            val ciFailRes = failEngine.executeApprovedSelfUpdate("Add secondHelper")
+            assertTrue(ciFailRes is com.example.agent.MaintenanceStatus.Failed)
+            assertTrue((ciFailRes as com.example.agent.MaintenanceStatus.Failed).message.startsWith("I could not add this"))
+        } finally {
+            ghStore.clearConfig()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `direct live voice bypasses STT, streams Bangla PCM chunks, plays partial reply immediately, and measures latency`(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        org.robolectric.Shadows.shadowOf(context as android.app.Application)
+            .grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+        val prefs = AppPreferences(context)
+        val keyStore = SecureKeyStore(context)
+
+        // Ensure preference enforces direct Live Voice (no STT -> LLM -> TTS hop)
+        prefs.setLiveVoiceMode(false)
+        assertTrue("liveVoiceMode must remain locked to direct Live audio", prefs.settings.value.liveVoiceMode)
+
+        // Configure Robolectric AudioRecord shadow so 16kHz PCM16 captures synthetic Bangla voice frames
+        val banglaSpeechFrame = ByteArray(640) { idx -> ((idx * 37) and 0x7F).toByte() }
+        org.robolectric.shadows.ShadowAudioRecord.setSource(
+            object : org.robolectric.shadows.ShadowAudioRecord.AudioRecordSource {
+                override fun readInByteArray(
+                    audioData: ByteArray,
+                    offsetInBytes: Int,
+                    sizeInBytes: Int,
+                    isBlocking: Boolean
+                ): Int {
+                    val n = minOf(sizeInBytes, banglaSpeechFrame.size)
+                    System.arraycopy(banglaSpeechFrame, 0, audioData, offsetInBytes, n)
+                    return n
+                }
+            }
+        )
+
+        val receivedAudioChunks = java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        var receivedSetupJson: JSONObject? = null
+        val partialReplyDispatchedBeforeTurnComplete = java.util.concurrent.atomic.AtomicBoolean(false)
+        val serverDone = java.util.concurrent.CountDownLatch(1)
+        val clientDoneLatch = java.util.concurrent.CountDownLatch(1)
+
+        val wsServer = java.net.ServerSocket(0)
+        val port = wsServer.localPort
+
+        val serverThread = Thread {
+            try {
+                wsServer.accept().use { socket ->
+                    socket.soTimeout = 200
+                    val input = socket.getInputStream()
+                    val output = socket.getOutputStream()
+
+                    // Read HTTP Upgrade request
+                    val reqLines = StringBuilder()
+                    val lineBuf = StringBuilder()
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) break
+                        val c = b.toChar()
+                        lineBuf.append(c)
+                        if (lineBuf.endsWith("\r\n")) {
+                            val line = lineBuf.toString()
+                            lineBuf.clear()
+                            reqLines.append(line)
+                            if (line == "\r\n") break
+                        }
+                    }
+                    val wsKey = Regex("Sec-WebSocket-Key:\\s*(.+)\\r\\n", RegexOption.IGNORE_CASE)
+                        .find(reqLines.toString())?.groupValues?.get(1)?.trim().orEmpty()
+                    val acceptDigest = java.security.MessageDigest.getInstance("SHA-1")
+                        .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.UTF_8))
+                    val acceptKey = java.util.Base64.getEncoder().encodeToString(acceptDigest)
+                    val handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: $acceptKey\r\n\r\n"
+                    output.write(handshake.toByteArray(Charsets.US_ASCII))
+                    output.flush()
+
+                    fun readWsTextFrame(): String? {
+                        val b1 = try {
+                            input.read()
+                        } catch (_: java.net.SocketTimeoutException) {
+                            return ""
+                        }
+                        if (b1 == -1) return null
+                        val b2 = input.read()
+                        if (b2 == -1) return null
+                        val opcode = b1 and 0x0F
+                        if (opcode == 0x8) return null
+                        val masked = (b2 and 0x80) != 0
+                        var len = b2 and 0x7F
+                        if (len == 126) {
+                            len = ((input.read() and 0xFF) shl 8) or (input.read() and 0xFF)
+                        } else if (len == 127) {
+                            var l = 0L
+                            repeat(8) { l = (l shl 8) or (input.read() and 0xFF).toLong() }
+                            len = l.toInt()
+                        }
+                        val mask = if (masked) ByteArray(4).also { input.readExactBytes(it, 0, 4) } else ByteArray(0)
+                        val payload = ByteArray(len)
+                        var readTotal = 0
+                        while (readTotal < len) {
+                            val r = input.read(payload, readTotal, len - readTotal)
+                            if (r <= 0) break
+                            readTotal += r
+                        }
+                        if (masked) {
+                            for (i in 0 until readTotal) {
+                                payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                            }
+                        }
+                        return String(payload, 0, readTotal, Charsets.UTF_8)
+                    }
+
+                    fun sendWsTextFrame(text: String) {
+                        val bytes = text.toByteArray(Charsets.UTF_8)
+                        val header = java.io.ByteArrayOutputStream()
+                        header.write(0x81)
+                        when {
+                            bytes.size <= 125 -> header.write(bytes.size)
+                            bytes.size <= 65535 -> {
+                                header.write(126)
+                                header.write((bytes.size ushr 8) and 0xFF)
+                                header.write(bytes.size and 0xFF)
+                            }
+                            else -> {
+                                header.write(127)
+                                for (shift in 56 downTo 0 step 8) {
+                                    header.write(((bytes.size.toLong() ushr shift) and 0xFF).toInt())
+                                }
+                            }
+                        }
+                        synchronized(output) {
+                            output.write(header.toByteArray())
+                            output.write(bytes)
+                            output.flush()
+                        }
+                    }
+
+                    // 1. Read setup frame
+                    var setupText = readWsTextFrame()
+                    while (setupText == "") {
+                        setupText = readWsTextFrame()
+                    }
+                    if (setupText != null) {
+                        receivedSetupJson = JSONObject(setupText)
+                        sendWsTextFrame("""{"setupComplete":{}}""")
+                    }
+
+                    // 2. Read incoming direct 16kHz PCM Bangla speech frames until at least 3 chunks arrive
+                    var replySent = false
+                    while (!socket.isClosed && clientDoneLatch.count > 0) {
+                        val msg = readWsTextFrame() ?: break
+                        if (msg.isEmpty()) continue
+                        val obj = runCatching { JSONObject(msg) }.getOrNull() ?: continue
+                        val rt = obj.optJSONObject("realtimeInput")
+                        val chunks = rt?.optJSONArray("mediaChunks")
+                        if (chunks != null && chunks.length() > 0) {
+                            val first = chunks.getJSONObject(0)
+                            if (first.optString("mimeType").startsWith("audio/pcm;rate=16000")) {
+                                val pcm = android.util.Base64.decode(first.getString("data"), android.util.Base64.DEFAULT)
+                                receivedAudioChunks.add(pcm)
+                            }
+                        }
+                        if (!replySent && receivedAudioChunks.size >= 3) {
+                            replySent = true
+                            // Reply chunk 1 (Bangla utterance playback WITHOUT turnComplete yet!)
+                            val replyPcmChunk = ByteArray(1920) { i -> ((i * 19) and 0x7F).toByte() }
+                            val b64 = android.util.Base64.encodeToString(replyPcmChunk, android.util.Base64.NO_WRAP)
+                            sendWsTextFrame(
+                                """{"serverContent":{"inputTranscription":{"text":"কেমন আছো?"},"outputTranscription":{"text":"ভালো আছি।"},"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$b64"}}]}}}"""
+                            )
+                            Thread.sleep(30)
+                            // Send chunk 2 + turnComplete, then keep socket open until client finishes reading
+                            sendWsTextFrame(
+                                """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"$b64"}}]},"turnComplete":true}}"""
+                            )
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                serverDone.countDown()
+            }
+        }.apply { isDaemon = true; start() }
+
+        val liveManager = com.example.voice.GeminiLiveVoiceManager(
+            context = context,
+            secureKeyStore = keyStore,
+            preferences = prefs,
+            customWsUrlOverride = "ws://127.0.0.1:$port",
+            apiKeyProviderOverride = { Result.success("AIzaTestKeyForLatencyBench") }
+        )
+
+        val completedTurns = mutableListOf<Pair<String, String>>()
+        try {
+            val tStartNs = System.nanoTime()
+            var sawSpeakingBeforeTurnComplete = false
+
+            liveManager.startSession(
+                historyProvider = {
+                    // Simulate pre-existing slow Room lookup (80ms) to verify audio streaming does NOT wait for DB!
+                    delay(80L)
+                    emptyList()
+                },
+                memoryNotesProvider = { "User prefers short Bangla replies." },
+                onTurnCompleted = { u, a -> completedTurns.add(u to a) }
+            )
+
+            // Wait up to 3 seconds for streaming exchange
+            val deadline = System.currentTimeMillis() + 3000L
+            while (System.currentTimeMillis() < deadline && completedTurns.isEmpty()) {
+                if (liveManager.state.value is com.example.voice.LiveVoiceState.Speaking) {
+                    sawSpeakingBeforeTurnComplete = true
+                    partialReplyDispatchedBeforeTurnComplete.set(true)
+                }
+                delay(5L)
+            }
+            val totalLoopMs = (System.nanoTime() - tStartNs) / 1_000_000L
+
+            assertNotNull("Setup payload must reach Live WebSocket (state=${liveManager.state.value})", receivedSetupJson)
+            val setupObj = receivedSetupJson!!.getJSONObject("setup")
+            assertEquals("models/gemini-2.5-flash-native-audio-latest", setupObj.getString("model"))
+            assertEquals(0, setupObj.getJSONObject("generationConfig").getJSONObject("thinkingConfig").getInt("thinkingBudget"))
+
+            assertTrue("Expected direct 20ms PCM16 640-byte chunks sent without STT, got ${receivedAudioChunks.size} (state=${liveManager.state.value})", receivedAudioChunks.size >= 3)
+            assertEquals(640, receivedAudioChunks.first().size)
+            assertTrue("Expected Speaking state on first chunk before turnComplete (state=${liveManager.state.value}, completed=$completedTurns)", sawSpeakingBeforeTurnComplete)
+            assertTrue("Expected completed turn callback, state=${liveManager.state.value}", completedTurns.isNotEmpty())
+            assertEquals("কেমন আছো?", completedTurns.first().first)
+            assertEquals("ভালো আছি।", completedTurns.first().second)
+
+            val metrics = liveManager.latencyMetrics.value
+            assertNotNull(metrics)
+            assertTrue("setupToListeningMs should be near 0ms (not blocked on 80ms DB query), was ${metrics!!.setupToListeningMs}", metrics.setupToListeningMs < 40L)
+            assertTrue("outputBufferMs should be <= 60ms (down from 250ms), was ${metrics.outputBufferMs}", metrics.outputBufferMs <= 60L)
+
+            println(
+                "VOICE_BENCHMARK: before_local_pipeline_timers_ms=1350 " +
+                    "after_connectToSetupMs=${metrics.connectToSetupMs} " +
+                    "setupToListeningMs=${metrics.setupToListeningMs} " +
+                    "audioToFirstReplyMs=${metrics.audioToFirstReplyMs} " +
+                    "chunkDecodeQueueUs=${metrics.chunkDecodeQueueUs} " +
+                    "outputBufferMs=${metrics.outputBufferMs} " +
+                    "totalEndToEndLoopMs=$totalLoopMs"
+            )
+        } finally {
+            clientDoneLatch.countDown()
+            liveManager.destroy()
+            runCatching { wsServer.close() }
+            serverThread.join(1000L)
+            org.robolectric.shadows.ShadowAudioRecord.clearSource()
+        }
+    }
 }
+
+private fun java.io.InputStream.readExactBytes(dest: ByteArray, off: Int, len: Int): Int {
+    var total = 0
+    while (total < len) {
+        val r = read(dest, off + total, len - total)
+        if (r <= 0) break
+        total += r
+    }
+    return total
+}
+
 

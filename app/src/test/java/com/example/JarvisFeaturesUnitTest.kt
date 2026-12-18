@@ -10,8 +10,10 @@ import com.example.agent.ScreenElement
 import com.example.agent.ScreenSnapshot
 import com.example.agent.WebProjectBuilder
 import com.example.data.ai.GeminiDirectAiRepository
+import com.example.data.ai.JarvisModelTools
 import com.example.data.local.GitHubRepoConfig
 import com.example.data.remote.DocSearchService
+import com.example.ui.JarvisViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -116,43 +118,34 @@ class JarvisFeaturesUnitTest {
     }
 
     @Test
-    fun `live chat system instruction matches requested specification verbatim`() {
-        val expected = """
-            You are JARVIS, a voice AI assistant. Always reply in Bengali (Bangladeshi, casual spoken style), in short, clear sentences. Do exactly what the user asks. Do nothing unless the user asks.
+    fun `permanent identity block stays first in all instructions with tools directive and short reply rule`() {
+        val identity = GeminiDirectAiRepository.PERMANENT_IDENTITY_BLOCK
+        assertTrue(identity.contains("Jarvis AI"))
+        assertTrue(identity.contains("Shakil"))
+        assertTrue(identity.contains("I am Jarvis AI. Shakil made me."))
+        assertTrue(identity.contains("Google's live chat"))
 
-            Your app has the features below. They really work. You are part of the app, so these features are YOUR abilities. Never say you cannot do them.
+        val livePrompt = GeminiDirectAiRepository.LIVE_CHAT_SYSTEM_INSTRUCTION
+        assertTrue("Live prompt must start with IDENTITY block", livePrompt.startsWith(identity))
+        assertTrue(livePrompt.contains(JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE))
+        assertTrue(livePrompt.contains("Never say a feature does not exist."))
+        assertTrue(livePrompt.contains("short"))
 
-            1. Phone control: when Accessibility is on, you can read the screen, tap, type, and open the browser and YouTube. If Accessibility is off, tell the user to go to the Agent page and turn it on.
-
-            2. Self-learning coding: you can open the browser and study HTML, CSS and JavaScript courses step by step, and take notes. When the user asks you to learn coding, never say you cannot. Say OK, starting now, and trigger the app's course feature.
-
-            3. Web game and website builder: you can build games like Snake and Tic-Tac-Toe, and websites, and give the user a link when finished.
-
-            4. Self-update, backup and diagnostics: always make a backup before any update. Never change anything without the user's clear permission.
-
-            5. Memory and knowledge vault: you can remember important things the user tells you.
-
-            Important rules:
-            - You and the app's features are one team. Never claim you cannot do something that an app feature can do.
-            - Only say a task is finished after you receive the report from the app feature. If there is no report yet, say the task is still running and ask the user to wait.
-            - Never refuse a task because you think your own memory has no coding knowledge. Trigger the feature and start learning.
-            - If you truly cannot do something, say honestly why and what would fix it.
-            - Never give two different answers at the same time. Give one clear answer only.
-            - Keep replies short, fast and clear.
-
-            Voice rule: There must be only ONE voice speaking at any time. The live chat voice is the only voice. Never trigger the app's own text-to-speech to read your replies aloud, and never repeat a reply that has already been spoken. When an app feature finishes a task, do not announce it separately. Include the result in your own single reply. Give one answer, once, and then stop.
-
-            Priority rule: When the user says things like "go learn coding" or "build a game", do not discuss whether you can. Trigger the matching app feature immediately, then briefly tell the user in Bengali that you have started.
-        """.trimIndent()
-
-        assertEquals(expected, GeminiDirectAiRepository.LIVE_CHAT_SYSTEM_INSTRUCTION)
         assertEquals(
-            expected,
+            livePrompt,
             GeminiDirectAiRepository.buildConversationalSystemPrompt(
                 isLiveVoice = true,
                 memoryNotesContext = "Ignored in live systemInstruction"
             )
         )
+
+        val chatPrompt = GeminiDirectAiRepository.buildConversationalSystemPrompt(
+            isLiveVoice = false,
+            memoryNotesContext = "Note: user prefers Kotlin."
+        )
+        assertTrue("Chat prompt must start with IDENTITY block", chatPrompt.startsWith(identity))
+        assertTrue(chatPrompt.contains(JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE))
+        assertTrue(chatPrompt.contains("Keep replies short"))
     }
 
     @Test
@@ -183,33 +176,66 @@ class JarvisFeaturesUnitTest {
     }
 
     @Test
-    fun `learning permission gate requires two exact yes confirmations and aborts on no`() {
+    fun `learning permission gate requires exact prompt, second confirm, and manual screen tap before opening browser`() {
         val gate = LearningPermissionGate()
 
         val firstAsk = gate.requestSessionStart(openBrowser = true)
         assertEquals(LearningPermissionStep.AWAITING_FIRST_YES, firstAsk.step)
-        assertEquals("Do you want me to go learn code now?", firstAsk.promptText)
+        assertEquals("I want to go to the browser to learn. Do you give permission?", firstAsk.promptText)
 
-        // First "yes" moves to second prompt
+        // First "yes" moves to second confirmation
         val secondAsk = gate.handleReply(isYes = true, isNo = false) as LearningGateDecision.AskPrompt
         assertEquals(LearningPermissionStep.AWAITING_SECOND_YES, secondAsk.step)
-        assertEquals("Are you sure? I will open the browser and start learning.", secondAsk.promptText)
 
-        // "no" on second step cancels without starting
+        // "no" on second step cancels without opening browser
         val cancelled = gate.handleReply(isYes = false, isNo = true)
         assertTrue(cancelled is LearningGateDecision.Cancelled)
         assertFalse(gate.isAwaitingPermission())
 
-        // Full double "yes" approves start
+        // After two yes replies, it STILL waits for user screen tap (voice/text alone cannot open browser!)
         gate.requestSessionStart(openBrowser = true)
         assertTrue(gate.handleReply(isYes = true, isNo = false) is LearningGateDecision.AskPrompt)
-        val approved = gate.handleReply(isYes = true, isNo = false)
+        val waitingTap = gate.handleReply(isYes = true, isNo = false) as LearningGateDecision.AskPrompt
+        assertEquals(LearningPermissionStep.AWAITING_SCREEN_TAP, waitingTap.step)
+
+        val blockedWithoutTap = gate.handleReply(isYes = true, isNo = false, fromScreenTap = false)
+        assertTrue(blockedWithoutTap is LearningGateDecision.AskPrompt)
+        assertEquals(LearningPermissionStep.AWAITING_SCREEN_TAP, gate.currentStep)
+
+        // Only explicit screen tap unlocks ApprovedToStart
+        val approved = gate.handleReply(isYes = true, isNo = false, fromScreenTap = true)
         assertEquals(LearningGateDecision.ApprovedToStart(openBrowser = true), approved)
         assertFalse(gate.isAwaitingPermission())
     }
 
     @Test
-    fun `self maintenance selects fastest flash-lite models and enforces surgical edits`() {
+    fun `all media, app-building, links, browser, and self-update functions are listed and Flash-Lite comes first`() {
+        assertEquals(9, JarvisModelTools.ALL_TOOL_NAMES.size)
+        assertTrue(JarvisModelTools.ALL_TOOL_NAMES.containsAll(
+            listOf(
+                JarvisModelTools.TOOL_ANALYZE_UPLOADED_MEDIA,
+                JarvisModelTools.TOOL_EDIT_IMAGE,
+                JarvisModelTools.TOOL_GENERATE_IMAGE,
+                JarvisModelTools.TOOL_IMAGE_TO_VIDEO,
+                JarvisModelTools.TOOL_CREATE_VIDEO,
+                JarvisModelTools.TOOL_BUILD_APP_OR_GAME,
+                JarvisModelTools.TOOL_GET_APP_LINKS,
+                JarvisModelTools.TOOL_OPEN_BROWSER_OR_URL,
+                JarvisModelTools.TOOL_SELF_UPDATE_APP
+            )
+        ))
+
+        val fastModels = GeminiDirectAiRepository.selectFastestChatModels("gemini-2.5-pro")
+        assertTrue(fastModels.first().contains("flash-lite"))
+        assertFalse(fastModels.any { "pro" in it.lowercase() })
+
+        assertTrue(JarvisViewModel.isSpeculativeMatch("What is Kotlin?", "What is Kotlin"))
+        assertTrue(JarvisViewModel.isSpeculativeMatch("Tell me about Python", "  tell   me about python. "))
+        assertFalse(JarvisViewModel.isSpeculativeMatch("What is the weather?", "Open Chrome browser"))
+    }
+
+    @Test
+    fun `self maintenance selects fastest flash-lite models, rejects no-ops, and validates kotlin edits`() {
         val models = com.example.agent.SelfMaintenanceEngine.selectFastestFlashModels("gemini-2.5-flash")
         assertTrue(models.first().contains("flash-lite"))
         assertFalse(models.any { "pro" in it.lowercase() })
@@ -233,6 +259,27 @@ class JarvisFeaturesUnitTest {
         val resultText = applied.getOrThrow()
         assertTrue(resultText.contains("addedFastHelper"))
         assertTrue(resultText.contains("existingFeature"))
+        assertEquals(null, com.example.agent.SelfMaintenanceEngine.validateKotlinSyntaxStructure(resultText))
+        assertEquals(
+            listOf("addedFastHelper"),
+            com.example.agent.SelfMaintenanceEngine.extractAddedKotlinSymbols(original, resultText)
+        )
+
+        // Reject no-op edit where replace matches search
+        val noOpEdit = listOf(
+            com.example.agent.SurgicalEdit(
+                search = "    fun hello(): String = \"hi\"",
+                replace = "    fun hello(): String = \"hi\""
+            )
+        )
+        assertTrue(com.example.agent.SelfMaintenanceEngine.applySurgicalEdits(original, noOpEdit).isFailure)
+
+        // Reject broken brace structure
+        assertTrue(
+            com.example.agent.SelfMaintenanceEngine.validateKotlinSyntaxStructure(
+                "package com.example\nclass Broken { fun x() {"
+            ) != null
+        )
 
         // Reject attempts to replace almost the whole file instead of a small hunk
         val fullRewriteAttempt = listOf(

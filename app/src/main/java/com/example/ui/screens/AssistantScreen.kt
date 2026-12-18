@@ -75,6 +75,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.agent.LearningPermissionGate
+import com.example.agent.LearningPermissionStep
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.PendingAttachment
 import com.example.ui.MediaActionMode
@@ -123,6 +125,8 @@ fun AssistantScreen(
     onClearHistory: () -> Unit,
     onOpenLink: (String) -> Unit,
     onShowMessage: (String) -> Unit,
+    learningPermissionStep: LearningPermissionStep = LearningPermissionStep.NONE,
+    onRespondLearningPermission: (approved: Boolean, fromScreenTap: Boolean) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -602,6 +606,73 @@ fun AssistantScreen(
                                         color = JarvisCyan
                                     )
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = learningPermissionStep != LearningPermissionStep.NONE) {
+                val stepTitle = when (learningPermissionStep) {
+                    LearningPermissionStep.AWAITING_FIRST_YES -> "Browser Learning Permission (1/3)"
+                    LearningPermissionStep.AWAITING_SECOND_YES -> "Confirm Permission (2/3)"
+                    LearningPermissionStep.AWAITING_SCREEN_TAP -> "Tap Screen to Open Browser (3/3)"
+                    LearningPermissionStep.NONE -> ""
+                }
+                val stepMessage = when (learningPermissionStep) {
+                    LearningPermissionStep.AWAITING_FIRST_YES -> LearningPermissionGate.FIRST_PERMISSION_PROMPT
+                    LearningPermissionStep.AWAITING_SECOND_YES -> LearningPermissionGate.SECOND_PERMISSION_PROMPT
+                    LearningPermissionStep.AWAITING_SCREEN_TAP -> LearningPermissionGate.TAP_SCREEN_PROMPT
+                    LearningPermissionStep.NONE -> ""
+                }
+                val actionLabel = when (learningPermissionStep) {
+                    LearningPermissionStep.AWAITING_FIRST_YES -> "Yes, Continue"
+                    LearningPermissionStep.AWAITING_SECOND_YES -> "Confirm Yes"
+                    LearningPermissionStep.AWAITING_SCREEN_TAP -> "Tap to Open Browser"
+                    LearningPermissionStep.NONE -> "Yes"
+                }
+                val isTapStep = learningPermissionStep == LearningPermissionStep.AWAITING_SCREEN_TAP
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)),
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stepTitle,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = stepMessage,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedButton(
+                                onClick = { onRespondLearningPermission(false, true) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("assistant_learning_no_button")
+                            ) {
+                                Text("No / Cancel")
+                            }
+                            Button(
+                                onClick = { onRespondLearningPermission(true, isTapStep) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("assistant_learning_yes_button")
+                            ) {
+                                Text(actionLabel)
                             }
                         }
                     }

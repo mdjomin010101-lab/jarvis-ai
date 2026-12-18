@@ -53,7 +53,8 @@ interface AiRepository {
         history: List<ChatMessageEntity>,
         matchedNotes: List<KnowledgeNoteEntity>,
         memoryNotesContext: String = "",
-        attachment: ChatAttachmentPayload? = null
+        attachment: ChatAttachmentPayload? = null,
+        toolExecutor: JarvisToolExecutor? = null
     ): Flow<AiStreamEvent>
 
     suspend fun editOrGenerateImage(

@@ -356,36 +356,54 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
         }
     }
 
-    // Two-step permission dialog before every browser code-learning session
+    // Three-step permission dialog before every browser learning session (includes final explicit screen tap!)
     if (pendingDeleteFile == null &&
         pendingProblemFix == null &&
         pendingSuggestion == null &&
         pendingUpdateApproval == null &&
         learningPermissionStep != LearningPermissionStep.NONE
     ) {
-        val isFirstStep = learningPermissionStep == LearningPermissionStep.AWAITING_FIRST_YES
-        val promptText = if (isFirstStep) {
-            LearningPermissionGate.FIRST_PERMISSION_PROMPT
-        } else {
-            LearningPermissionGate.SECOND_PERMISSION_PROMPT
+        val dialogTitle = when (learningPermissionStep) {
+            LearningPermissionStep.AWAITING_FIRST_YES -> "Browser Learning Permission (1/3)"
+            LearningPermissionStep.AWAITING_SECOND_YES -> "Confirm Permission (2/3)"
+            LearningPermissionStep.AWAITING_SCREEN_TAP -> "Tap Screen to Open Chrome (3/3)"
+            LearningPermissionStep.NONE -> ""
+        }
+        val promptText = when (learningPermissionStep) {
+            LearningPermissionStep.AWAITING_FIRST_YES -> LearningPermissionGate.FIRST_PERMISSION_PROMPT
+            LearningPermissionStep.AWAITING_SECOND_YES -> LearningPermissionGate.SECOND_PERMISSION_PROMPT
+            LearningPermissionStep.AWAITING_SCREEN_TAP -> LearningPermissionGate.TAP_SCREEN_PROMPT
+            LearningPermissionStep.NONE -> ""
+        }
+        val isTapStep = learningPermissionStep == LearningPermissionStep.AWAITING_SCREEN_TAP
+        val buttonLabel = when (learningPermissionStep) {
+            LearningPermissionStep.AWAITING_FIRST_YES -> "Yes"
+            LearningPermissionStep.AWAITING_SECOND_YES -> "Confirm Yes"
+            LearningPermissionStep.AWAITING_SCREEN_TAP -> "Tap to Open Browser"
+            LearningPermissionStep.NONE -> "Yes"
         }
         AlertDialog(
-            onDismissRequest = { viewModel.respondToLearningPermission(approved = false) },
-            title = {
-                Text(if (isFirstStep) "Code Learning Permission (1/2)" else "Confirm Start (2/2)")
-            },
+            onDismissRequest = { viewModel.respondToLearningPermission(approved = false, fromScreenTap = true) },
+            title = { Text(dialogTitle) },
             text = { Text(promptText) },
             confirmButton = {
                 Button(
-                    onClick = { viewModel.respondToLearningPermission(approved = true) },
-                    modifier = Modifier.testTag("confirm_learning_yes")
+                    onClick = {
+                        viewModel.respondToLearningPermission(
+                            approved = true,
+                            fromScreenTap = isTapStep
+                        )
+                    },
+                    modifier = Modifier.testTag(
+                        if (isTapStep) "confirm_learning_tap_screen" else "confirm_learning_yes"
+                    )
                 ) {
-                    Text("Yes")
+                    Text(buttonLabel)
                 }
             },
             dismissButton = {
                 TextButton(
-                    onClick = { viewModel.respondToLearningPermission(approved = false) },
+                    onClick = { viewModel.respondToLearningPermission(approved = false, fromScreenTap = true) },
                     modifier = Modifier.testTag("decline_learning_no")
                 ) {
                     Text("No")
@@ -555,6 +573,13 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             },
                             onShowMessage = { msg ->
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
+                            },
+                            learningPermissionStep = learningPermissionStep,
+                            onRespondLearningPermission = { approved, fromScreenTap ->
+                                viewModel.respondToLearningPermission(
+                                    approved = approved,
+                                    fromScreenTap = fromScreenTap
+                                )
                             }
                         )
                     }

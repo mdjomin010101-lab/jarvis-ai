@@ -21,6 +21,8 @@ import com.example.agent.CleanableFileItem
 import com.example.agent.CorrectionAttemptResult
 import com.example.agent.DetectedProblem
 import com.example.agent.FeatureSuggestion
+import com.example.agent.GitHubApkResolution
+import com.example.agent.GitHubSelfSyncClient
 import com.example.agent.JarvisAccessibilityService
 import com.example.agent.LearningGateDecision
 import com.example.agent.LearningPermissionGate
@@ -38,10 +40,12 @@ import com.example.agent.StorageStatus
 import com.example.agent.WebBuildEvent
 import com.example.agent.WebProjectBuilder
 import com.example.agent.WebsiteSafetyChecker
+import com.example.data.ai.AiReply
 import com.example.data.ai.AiRepository
 import com.example.data.ai.AiStreamEvent
 import com.example.data.ai.ChatAttachmentPayload
 import com.example.data.ai.GeminiDirectAiRepository
+import com.example.data.ai.JarvisModelTools
 import com.example.data.local.AppPreferences
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.GitHubCredentialStore
@@ -63,6 +67,7 @@ import com.example.voice.LiveVoiceState
 import com.example.voice.TtsStatus
 import com.example.voice.VoiceInputState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -75,8 +80,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 
 enum class MediaActionMode {
@@ -92,6 +101,25 @@ sealed interface ApiKeyVerificationState {
     data object Verifying : ApiKeyVerificationState
     data class Success(val message: String, val modelId: String) : ApiKeyVerificationState
     data class Error(val message: String) : ApiKeyVerificationState
+}
+
+sealed interface GitHubApkUiState {
+    data object Hidden : GitHubApkUiState
+    data object Checking : GitHubApkUiState
+    data class NeedsRepoSetup(val message: String = "") : GitHubApkUiState
+    data class VerifiedReleasePrompt(
+        val releasePageUrl: String,
+        val directApkUrl: String,
+        val releaseTag: String,
+        val apkFileName: String,
+        val sizeBytes: Long,
+        val downloadVerified: Boolean
+    ) : GitHubApkUiState
+    data class ActionsBuildPrompt(
+        val actionsRunUrl: String,
+        val artifactName: String,
+        val sizeBytes: Long
+    ) : GitHubApkUiState
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -111,6 +139,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     // Autonomous Agent, Memory, Diagnostics & Self-Maintenance Managers
     val memoryNotesManager = MemoryNotesManager(application)
     val gitHubStore = GitHubCredentialStore(application)
+    private val gitHubSyncClient = GitHubSelfSyncClient()
     val diagnosticsMonitor = AppDiagnosticsMonitor(application)
     val phoneControlBridge = PhoneControlBridge(application, websiteSafetyChecker)
     val storageCleanupManager = StorageCleanupManager(application)
@@ -163,6 +192,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val maintenanceBackups: StateFlow<List<BackupRecord>> = selfMaintenance.backups
     val gitHubConfig: StateFlow<GitHubRepoConfig> = gitHubStore.config
 
+    private val _gitHubApkUiState = MutableStateFlow<GitHubApkUiState>(GitHubApkUiState.Hidden)
+    val gitHubApkUiState: StateFlow<GitHubApkUiState> = _gitHubApkUiState.asStateFlow()
+
     private val _screenSummary = MutableStateFlow("")
     val screenSummary: StateFlow<String> = _screenSummary.asStateFlow()
 
@@ -199,7 +231,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         },
         onCallEnded = {
             autonomousLearner.onCallEnded()
-            if (wasLiveActiveBeforeCall && userSettings.value.liveVoiceMode && hasApiKey.value) {
+            if (wasLiveActiveBeforeCall && hasApiKey.value) {
                 wasLiveActiveBeforeCall = false
                 startLiveVoiceSessionWithMemory()
             }
@@ -235,6 +267,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val apiKeyVerification: StateFlow<ApiKeyVerificationState> = _apiKeyVerification.asStateFlow()
 
     private var activeGenerationJob: Job? = null
+
+    // Speculative partial-speech streaming cache so classic voice replies start right as user stops speaking
+    private val speculativeLock = Mutex()
+    private var speculativeJob: Job? = null
+    private var speculativeQuery: String = ""
+    private var speculativeEvents: MutableList<AiStreamEvent> = mutableListOf()
+    private var speculativeCompletedSignal: CompletableDeferred<Unit>? = null
+    private var speculativeLastStartedMs: Long = 0L
 
     // Knowledge Vault & Search state
     private val _vaultSearchQuery = MutableStateFlow("")
@@ -294,7 +334,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
-        voiceInputManager.prewarm()
         liveVoiceManager.prewarm()
         callMonitor.start()
         diagnosticsMonitor.installUncaughtExceptionMonitor()
@@ -431,40 +470,28 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         ttsManager.stop()
         _assistantError.value = null
 
-        if (userSettings.value.liveVoiceMode) {
-            voiceInputManager.stopSession()
-            when (liveVoiceManager.state.value) {
-                is LiveVoiceState.Speaking -> {
-                    // Instant tap barge-in: stop JARVIS voice and listen to user right away!
-                    liveVoiceManager.interruptAssistantAndListen()
-                }
-                is LiveVoiceState.Listening,
-                is LiveVoiceState.Connecting,
-                is LiveVoiceState.Reconnecting -> {
-                    liveVoiceManager.stopSession()
-                }
-                is LiveVoiceState.Idle,
-                is LiveVoiceState.Error -> {
-                    liveVoiceManager.clearError()
-                    startLiveVoiceSessionWithMemory()
-                }
+        // Direct microphone audio streaming to Gemini Live API (no Speech-to-Text -> LLM -> TTS hop)
+        voiceInputManager.stopSession()
+        when (liveVoiceManager.state.value) {
+            is LiveVoiceState.Speaking -> {
+                // Instant tap barge-in: stop JARVIS voice and listen to user right away!
+                liveVoiceManager.interruptAssistantAndListen()
             }
-        } else {
-            liveVoiceManager.stopSession()
-            _backgroundVoiceActive.value = true
-            JarvisVoiceForegroundService.startOrUpdate(
-                getApplication(),
-                "Listening in background — tap Stop to turn off"
-            )
-            voiceInputManager.startSession(
-                continuous = userSettings.value.continuousVoiceMode
-            ) { recognizedText ->
-                sendUserMessage(recognizedText)
+            is LiveVoiceState.Listening,
+            is LiveVoiceState.Connecting,
+            is LiveVoiceState.Reconnecting -> {
+                liveVoiceManager.stopSession()
+            }
+            is LiveVoiceState.Idle,
+            is LiveVoiceState.Error -> {
+                liveVoiceManager.clearError()
+                startLiveVoiceSessionWithMemory()
             }
         }
     }
 
     fun stopBanglaVoiceInput() {
+        cancelSpeculativePrefetch()
         _backgroundVoiceActive.value = false
         liveVoiceManager.stopSession()
         voiceInputManager.stopSession()
@@ -484,6 +511,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     _pendingAttachment.value = attachment
                     _mediaActionMode.value = MediaActionMode.AUTO
                     _assistantError.value = null
+                    // Immediately push uploaded photos/videos into active Live Chat so the Live model sees them right away
+                    if (isLiveChatActive()) {
+                        liveVoiceManager.sendAttachmentToSession(
+                            ChatAttachmentPayload(
+                                filePath = attachment.filePath,
+                                mimeType = attachment.mimeType,
+                                displayName = attachment.displayName,
+                                kind = attachment.kind
+                            )
+                        )
+                    }
                 }
                 .onFailure { err ->
                     _snackbarMessage.value = err.message ?: "ফাইলটি যুক্ত করা যায়নি।"
@@ -740,20 +778,36 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     null
                 }
 
-                // Branch 4: Standard & Multimodal Gemini Streaming Chat (Text + Image/Video/Audio/Files)
+                // Branch 4: Standard & Multimodal Gemini Streaming Chat (Text + Image/Video/Audio/Files + Tool Calling)
                 if (shouldSpeak) {
                     ttsManager.beginStreamedReply()
                     ttsStarted = true
                 }
 
                 var completed = false
-                aiRepository.streamBanglaReply(
-                    userQuery = displayUserText,
-                    history = historyBefore,
-                    matchedNotes = relevantNotes,
-                    memoryNotesContext = memoryContext,
-                    attachment = effectiveAttachment
-                ).collect { event ->
+                val useSpeculative = effectiveAttachment == null &&
+                    shouldPromoteSpeculativeStream(displayUserText)
+
+                val streamFlow = if (useSpeculative) {
+                    consumeSpeculativeOrFallbackFlow(
+                        userQuery = displayUserText,
+                        history = historyBefore,
+                        matchedNotes = relevantNotes,
+                        memoryNotesContext = memoryContext
+                    )
+                } else {
+                    cancelSpeculativePrefetch()
+                    aiRepository.streamBanglaReply(
+                        userQuery = displayUserText,
+                        history = historyBefore,
+                        matchedNotes = relevantNotes,
+                        memoryNotesContext = memoryContext,
+                        attachment = effectiveAttachment,
+                        toolExecutor = ::executeModelToolCall
+                    )
+                }
+
+                streamFlow.collect { event ->
                     when (event) {
                         is AiStreamEvent.StatusUpdate -> {
                             _generationStatusText.value = event.message
@@ -900,6 +954,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         return createKeywords.any { lower.contains(it) }
     }
 
+    private fun findLatestAttachmentMessage(
+        history: List<ChatMessageEntity>,
+        mediaKind: String = "auto"
+    ): ChatMessageEntity? {
+        val kindLower = mediaKind.lowercase().trim()
+        return history.asReversed().firstOrNull { msg ->
+            val path = msg.attachmentPath
+            if (path.isNullOrBlank() || !File(path).exists()) return@firstOrNull false
+            val k = msg.attachmentKind.orEmpty().lowercase()
+            when (kindLower) {
+                "image" -> k == "image" || k == "generated_image"
+                "video" -> k == "video" || k == "generated_video"
+                "audio" -> k == "audio"
+                "file" -> k == "file"
+                else -> true
+            }
+        }
+    }
+
     private fun drainCompletedSentences(
         buffer: StringBuilder,
         onSentenceReady: (String) -> Unit
@@ -919,15 +992,502 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         for (i in text.indices) {
             val ch = text[i]
             if (ch == '।' || ch == '?' || ch == '!' || ch == '\n') {
-                if (i >= 5) return i
-            } else if (ch == '.' && i >= 12) {
+                if (i >= 4) return i
+            } else if ((ch == '.' || ch == ',' || ch == ';') && i >= 12) {
                 val next = text.getOrNull(i + 1)
                 if (next == null || next.isWhitespace()) {
                     return i
                 }
             }
         }
+        // If no punctuation yet, flush first clause at word boundary around 42 chars so speech starts immediately
+        if (text.length >= 42) {
+            val spaceIdx = text.indexOf(' ', startIndex = 24)
+            if (spaceIdx > 0) return spaceIdx
+        }
         return null
+    }
+
+    private fun handleClassicVoicePartialSpeech(partial: String) {
+        val clean = partial.trim()
+        if (clean.length < 8 || clean.split(Regex("\\s+")).size < 2) return
+        if (!hasApiKey.value || _isGenerating.value || _pendingAttachment.value != null) return
+        if (_learningPermissionStep.value != LearningPermissionStep.NONE) return
+
+        val lower = clean.lowercase()
+        val hasSideEffectIntent = isCodingStudyIntent(lower) ||
+            isSelfUpdateIntent(lower) ||
+            isBuildWebProjectIntent(lower) ||
+            isVideoCreationIntent(lower, hasImage = false) ||
+            isImageEditIntent(lower) ||
+            isImageCreationIntent(lower) ||
+            isDiagnosticsCheckIntent(lower) ||
+            isDirectWebsiteOpenIntent(lower) ||
+            isMemoryDeleteIntent(lower) ||
+            lower.contains("browser") || lower.contains("chrome") ||
+            lower.contains("ব্রাউজার")
+        if (hasSideEffectIntent) return
+
+        val now = System.currentTimeMillis()
+        if (clean == speculativeQuery || (now - speculativeLastStartedMs) < 420L) return
+
+        speculativeLastStartedMs = now
+        speculativeJob?.cancel()
+        val doneSignal = CompletableDeferred<Unit>()
+        speculativeCompletedSignal = doneSignal
+        speculativeQuery = clean
+        speculativeEvents = mutableListOf()
+
+        speculativeJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val history = repository.getAllMessagesOnce()
+                val notes = repository.findRelevantNotes(clean)
+                val memCtx = memoryNotesManager.buildMemoryPromptContext(clean, maxLogChars = 4000)
+                aiRepository.streamBanglaReply(
+                    userQuery = clean,
+                    history = history,
+                    matchedNotes = notes,
+                    memoryNotesContext = memCtx,
+                    attachment = null,
+                    toolExecutor = null // zero side effects while pre-streaming partial speech!
+                ).collect { ev ->
+                    speculativeLock.withLock {
+                        speculativeEvents.add(ev)
+                    }
+                }
+            } finally {
+                doneSignal.complete(Unit)
+            }
+        }
+    }
+
+    private fun shouldPromoteSpeculativeStream(finalQuery: String): Boolean {
+        val spec = speculativeQuery.trim()
+        if (spec.isBlank() || speculativeJob == null) return false
+        return isSpeculativeMatch(spec, finalQuery)
+    }
+
+    private fun consumeSpeculativeOrFallbackFlow(
+        userQuery: String,
+        history: List<ChatMessageEntity>,
+        matchedNotes: List<KnowledgeNoteEntity>,
+        memoryNotesContext: String
+    ) = kotlinx.coroutines.flow.flow {
+        val signal = speculativeCompletedSignal
+        var cursor = 0
+        var sawError = false
+        while (true) {
+            val batch: List<AiStreamEvent>
+            val isFinished = signal == null || signal.isCompleted
+            speculativeLock.withLock {
+                batch = if (cursor < speculativeEvents.size) {
+                    speculativeEvents.subList(cursor, speculativeEvents.size).toList()
+                } else {
+                    emptyList()
+                }
+                cursor += batch.size
+            }
+            for (ev in batch) {
+                if (ev is AiStreamEvent.Error) {
+                    sawError = true
+                } else {
+                    emit(ev)
+                }
+                if (ev is AiStreamEvent.Completed) {
+                    return@flow
+                }
+            }
+            if (isFinished) break
+            delay(18L)
+        }
+        // Fallback if pre-fetch didn't complete cleanly
+        if (sawError || cursor == 0) {
+            aiRepository.streamBanglaReply(
+                userQuery = userQuery,
+                history = history,
+                matchedNotes = matchedNotes,
+                memoryNotesContext = memoryNotesContext,
+                attachment = null,
+                toolExecutor = ::executeModelToolCall
+            ).collect { emit(it) }
+        }
+    }
+
+    private fun cancelSpeculativePrefetch() {
+        speculativeJob?.cancel()
+        speculativeJob = null
+        speculativeQuery = ""
+        speculativeCompletedSignal?.complete(Unit)
+        speculativeCompletedSignal = null
+        speculativeEvents = mutableListOf()
+    }
+
+    /**
+     * Real executor backing all registered Gemini function declarations (tools) in both
+     * standard chat (`streamBanglaReply`) and Google Live Chat (`BidiGenerateContent`).
+     */
+    private suspend fun executeModelToolCall(name: String, args: JSONObject): JSONObject {
+        val history = repository.getAllMessagesOnce()
+        val pending = _pendingAttachment.value
+
+        return when (name) {
+            JarvisModelTools.TOOL_ANALYZE_UPLOADED_MEDIA -> {
+                val question = args.optString("question", "").trim()
+                    .ifBlank { "Please analyze and describe this uploaded media or file concisely." }
+                val kindReq = args.optString("media_kind", "auto").ifBlank { "auto" }
+                val payload = pending?.let {
+                    ChatAttachmentPayload(it.filePath, it.mimeType, it.displayName, it.kind)
+                } ?: findLatestAttachmentMessage(history, kindReq)?.let { msg ->
+                    ChatAttachmentPayload(
+                        filePath = msg.attachmentPath.orEmpty(),
+                        mimeType = msg.attachmentMimeType ?: "application/octet-stream",
+                        displayName = msg.attachmentName ?: "uploaded_media",
+                        kind = msg.attachmentKind ?: "file"
+                    )
+                }
+
+                if (payload == null || !File(payload.filePath).exists()) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", "No uploaded image, video, audio, or document was found. Ask the user to attach one using the paperclip button.")
+                } else {
+                    var finalReply: AiReply? = null
+                    var streamErr: String? = null
+                    aiRepository.streamBanglaReply(
+                        userQuery = question,
+                        history = emptyList(),
+                        matchedNotes = emptyList(),
+                        memoryNotesContext = "",
+                        attachment = payload,
+                        toolExecutor = null
+                    ).collect { ev ->
+                        when (ev) {
+                            is AiStreamEvent.Completed -> finalReply = ev.reply
+                            is AiStreamEvent.Error -> streamErr = ev.message
+                            else -> Unit
+                        }
+                    }
+                    val completedReply = finalReply
+                    if (completedReply != null) {
+                        JSONObject()
+                            .put("ok", true)
+                            .put("fileName", payload.displayName)
+                            .put("mediaKind", payload.kind)
+                            .put("analysis", completedReply.banglaText)
+                    } else {
+                        JSONObject()
+                            .put("ok", false)
+                            .put("error", streamErr ?: "Could not analyze media.")
+                    }
+                }
+            }
+
+            JarvisModelTools.TOOL_EDIT_IMAGE -> {
+                val instruction = args.optString("instruction", "").trim()
+                val sourceImg = pending?.takeIf { it.kind == "image" }
+                val fallbackImg = if (sourceImg == null) findLatestImageMessage(history) else null
+                val srcPath = sourceImg?.filePath ?: fallbackImg?.attachmentPath
+                val srcMime = sourceImg?.mimeType ?: fallbackImg?.attachmentMimeType
+                if (srcPath.isNullOrBlank()) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", "No uploaded image found to edit. Ask the user to attach or upload an image first.")
+                } else {
+                    val res = aiRepository.editOrGenerateImage(
+                        prompt = instruction,
+                        sourceImagePath = srcPath,
+                        sourceMimeType = srcMime
+                    )
+                    res.fold(
+                        onSuccess = { media ->
+                            repository.saveMessage(
+                                ChatMessageEntity(
+                                    role = "assistant",
+                                    text = media.captionText,
+                                    attachmentPath = media.filePath,
+                                    attachmentMimeType = media.mimeType,
+                                    attachmentName = media.displayName,
+                                    attachmentKind = "generated_image"
+                                )
+                            )
+                            JSONObject()
+                                .put("ok", true)
+                                .put("fileName", media.displayName)
+                                .put("filePath", media.filePath)
+                                .put("caption", media.captionText)
+                        },
+                        onFailure = { err ->
+                            JSONObject().put("ok", false).put("error", err.message ?: "Image editing failed.")
+                        }
+                    )
+                }
+            }
+
+            JarvisModelTools.TOOL_GENERATE_IMAGE -> {
+                val prompt = args.optString("prompt", "").trim()
+                val res = aiRepository.editOrGenerateImage(
+                    prompt = prompt,
+                    sourceImagePath = null,
+                    sourceMimeType = null
+                )
+                res.fold(
+                    onSuccess = { media ->
+                        repository.saveMessage(
+                            ChatMessageEntity(
+                                role = "assistant",
+                                text = media.captionText,
+                                attachmentPath = media.filePath,
+                                attachmentMimeType = media.mimeType,
+                                attachmentName = media.displayName,
+                                attachmentKind = "generated_image"
+                            )
+                        )
+                        JSONObject()
+                            .put("ok", true)
+                            .put("fileName", media.displayName)
+                            .put("filePath", media.filePath)
+                            .put("caption", media.captionText)
+                    },
+                    onFailure = { err ->
+                        JSONObject().put("ok", false).put("error", err.message ?: "Image generation failed.")
+                    }
+                )
+            }
+
+            JarvisModelTools.TOOL_IMAGE_TO_VIDEO -> {
+                val prompt = args.optString("prompt", "").trim()
+                val sourceImg = pending?.takeIf { it.kind == "image" }
+                val fallbackImg = if (sourceImg == null) findLatestImageMessage(history) else null
+                val srcPath = sourceImg?.filePath ?: fallbackImg?.attachmentPath
+                val srcMime = sourceImg?.mimeType ?: fallbackImg?.attachmentMimeType
+                if (srcPath.isNullOrBlank()) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", "No uploaded image found for image-to-video. Ask the user to attach an image first.")
+                } else {
+                    val res = aiRepository.generateVideo(
+                        prompt = prompt,
+                        sourceImagePath = srcPath,
+                        sourceMimeType = srcMime
+                    )
+                    res.fold(
+                        onSuccess = { media ->
+                            repository.saveMessage(
+                                ChatMessageEntity(
+                                    role = "assistant",
+                                    text = media.captionText,
+                                    attachmentPath = media.filePath,
+                                    attachmentMimeType = media.mimeType,
+                                    attachmentName = media.displayName,
+                                    attachmentKind = "generated_video"
+                                )
+                            )
+                            JSONObject()
+                                .put("ok", true)
+                                .put("fileName", media.displayName)
+                                .put("filePath", media.filePath)
+                                .put("caption", media.captionText)
+                        },
+                        onFailure = { err ->
+                            JSONObject().put("ok", false).put("error", err.message ?: "Image-to-video failed.")
+                        }
+                    )
+                }
+            }
+
+            JarvisModelTools.TOOL_CREATE_VIDEO -> {
+                val prompt = args.optString("prompt", "").trim()
+                val res = aiRepository.generateVideo(
+                    prompt = prompt,
+                    sourceImagePath = null,
+                    sourceMimeType = null
+                )
+                res.fold(
+                    onSuccess = { media ->
+                        repository.saveMessage(
+                            ChatMessageEntity(
+                                role = "assistant",
+                                text = media.captionText,
+                                attachmentPath = media.filePath,
+                                attachmentMimeType = media.mimeType,
+                                attachmentName = media.displayName,
+                                attachmentKind = "generated_video"
+                            )
+                        )
+                        JSONObject()
+                            .put("ok", true)
+                            .put("fileName", media.displayName)
+                            .put("filePath", media.filePath)
+                            .put("caption", media.captionText)
+                    },
+                    onFailure = { err ->
+                        JSONObject().put("ok", false).put("error", err.message ?: "Video creation failed.")
+                    }
+                )
+            }
+
+            JarvisModelTools.TOOL_BUILD_APP_OR_GAME -> {
+                val prompt = args.optString("prompt", "").trim()
+                var built: BuiltWebProject? = null
+                var errMsg: String? = null
+                val done = withTimeoutOrNull(45_000L) {
+                    webProjectBuilder.streamBuildWebProject(prompt).collect { ev ->
+                        when (ev) {
+                            is WebBuildEvent.Completed -> built = ev.project
+                            is WebBuildEvent.Error -> errMsg = ev.message
+                            else -> Unit
+                        }
+                    }
+                    true
+                } ?: false
+                val builtProject = built
+                if (done && builtProject != null) {
+                    JSONObject()
+                        .put("ok", true)
+                        .put("title", builtProject.title)
+                        .put("playUrl", builtProject.url)
+                        .put("downloadUrl", builtProject.downloadUrl)
+                } else {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("error", errMsg ?: "App/game build timed out.")
+                }
+            }
+
+            JarvisModelTools.TOOL_GET_APP_LINKS -> {
+                val itemType = args.optString("item_type", "all").lowercase()
+                val query = args.optString("name_query", "").lowercase().trim()
+                val items = JSONArray()
+                if (itemType == "all" || itemType == "game") {
+                    builtProjects.value
+                        .filter { query.isBlank() || it.title.lowercase().contains(query) }
+                        .take(5)
+                        .forEach { proj ->
+                            items.put(
+                                JSONObject()
+                                    .put("type", "game_or_app")
+                                    .put("title", proj.title)
+                                    .put("playUrl", proj.url)
+                                    .put("downloadUrl", proj.downloadUrl)
+                            )
+                        }
+                }
+                if (itemType == "all" || itemType == "image" || itemType == "video") {
+                    history.asReversed()
+                        .filter { !it.attachmentPath.isNullOrBlank() }
+                        .filter {
+                            itemType == "all" || it.attachmentKind.orEmpty().contains(itemType)
+                        }
+                        .take(5)
+                        .forEach { msg ->
+                            items.put(
+                                JSONObject()
+                                    .put("type", msg.attachmentKind ?: "media")
+                                    .put("name", msg.attachmentName ?: "media")
+                                    .put("savedPath", msg.attachmentPath ?: "")
+                            )
+                        }
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("count", items.length())
+                    .put("items", items)
+            }
+
+            JarvisModelTools.TOOL_OPEN_BROWSER_OR_URL -> {
+                val target = args.optString("target", "").trim()
+                val purpose = args.optString("purpose", "browse").lowercase()
+                val lowerTarget = target.lowercase()
+                val isLearning = purpose == "learn" ||
+                    "learn" in lowerTarget ||
+                    "code" in lowerTarget ||
+                    "coding" in lowerTarget ||
+                    "cyber" in lowerTarget ||
+                    "security" in lowerTarget
+                if (isLearning) {
+                    initiateBrowserCodeLearning(
+                        openBrowser = true,
+                        speakPrompt = false,
+                        preferredTopic = inferStudyPreferredTopic(lowerTarget)
+                    )
+                    JSONObject()
+                        .put("ok", true)
+                        .put("requiresPermission", true)
+                        .put("promptShown", LearningPermissionGate.FIRST_PERMISSION_PROMPT)
+                        .put("message", "Permission requested: ask user first permission, then confirm once more, and wait for user's screen tap before opening Chrome.")
+                } else {
+                    val prepared = requestOpenBrowserWithSafetyAndTap(target)
+                    prepared
+                }
+            }
+
+            JarvisModelTools.TOOL_SELF_UPDATE_APP -> {
+                val featureRequest = args.optString("feature_request", "").trim()
+                if (featureRequest.isBlank()) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("verified", false)
+                        .put("error", "I could not add this: no feature description was provided.")
+                } else {
+                    requestSelfUpdate(featureRequest)
+                    JSONObject()
+                        .put("ok", true)
+                        .put("verified", false)
+                        .put("awaitingOwnerPermission", true)
+                        .put(
+                            "message",
+                            "Update is NOT finished yet. Asked the owner for confirmation first. After 'yes', JARVIS will edit real source files and run read-back verification before saying 'Update finished.'."
+                        )
+                }
+            }
+
+            else -> JSONObject().put("ok", false).put("error", "Unknown function: $name")
+        }
+    }
+
+    private suspend fun requestOpenBrowserWithSafetyAndTap(urlOrQuery: String): JSONObject {
+        val primary = websiteSafetyChecker.normalizeInputToCandidateUrl(urlOrQuery)
+        val candidates = listOf(
+            primary,
+            "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(urlOrQuery.ifBlank { "programming" }, "UTF-8")}",
+            "https://developer.mozilla.org/en-US/search?q=${java.net.URLEncoder.encode(urlOrQuery.ifBlank { "programming" }, "UTF-8")}"
+        ).distinct()
+
+        for (candidate in candidates) {
+            val safety = websiteSafetyChecker.checkWebsiteBeforeOpening(candidate, "browsing")
+            if (safety.isVerifiedHttpsSafe) {
+                speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_SAFE)
+                _pendingExternalUrl.value = safety.checkedUrl
+                _pendingExternalActionDescription.value =
+                    "নিরাপদ সাইট যাচাই সম্পন্ন (${safety.checkedUrl})। Chrome ব্রাউজার খুলতে নিচে ট্যাপ করুন।"
+                return JSONObject()
+                    .put("ok", true)
+                    .put("safeUrl", safety.checkedUrl)
+                    .put("awaitingScreenTap", true)
+                    .put("message", "Site verified safe. Waiting for the user to confirm and tap on screen to open Chrome.")
+            } else {
+                speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_UNSAFE)
+            }
+        }
+        return JSONObject()
+            .put("ok", false)
+            .put("error", "Checked sites were unsafe, phishing, or suspicious, so browser was NOT opened.")
+    }
+
+    companion object {
+        fun isSpeculativeMatch(speculative: String, finalSpeech: String): Boolean {
+            val stripPunct = Regex("[\\p{P}\\p{S}]")
+            val a = speculative.replace(stripPunct, " ").trim().lowercase().replace(Regex("\\s+"), " ")
+            val b = finalSpeech.replace(stripPunct, " ").trim().lowercase().replace(Regex("\\s+"), " ")
+            if (a.isEmpty() || b.isEmpty()) return false
+            if (a == b) return true
+            val aTokens = a.split(' ').filter { it.isNotBlank() }
+            val bTokens = b.split(' ').filter { it.isNotBlank() }
+            if (bTokens.isEmpty()) return false
+            val common = aTokens.count { it in bTokens }
+            return common.toFloat() / bTokens.size.toFloat() >= 0.85f &&
+                kotlin.math.abs(aTokens.size - bTokens.size) <= 1
+        }
     }
 
     fun askAboutNote(note: KnowledgeNoteEntity) {
@@ -1142,13 +1702,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun setAutoSpeakReplies(enabled: Boolean) = preferences.setAutoSpeakReplies(enabled)
     fun setContinuousVoiceMode(enabled: Boolean) = preferences.setContinuousVoiceMode(enabled)
     fun setLiveVoiceMode(enabled: Boolean) {
-        if (!enabled) {
-            liveVoiceManager.stopSession()
-        } else {
-            ttsManager.stop()
-            voiceInputManager.stopSession()
-        }
-        preferences.setLiveVoiceMode(enabled)
+        // Direct Gemini Live audio streaming is always enabled so voice never drops back to slow STT -> TTS
+        ttsManager.stop()
+        voiceInputManager.stopSession()
+        preferences.setLiveVoiceMode(true)
     }
     fun setSpeechRate(rate: Float) {
         preferences.setSpeechRate(rate)
@@ -1187,9 +1744,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             memoryNotesProvider = {
                 memoryNotesManager.buildMemoryPromptContext(
                     query = liveUserTranscript.value,
-                    maxLogChars = 5500
+                    maxLogChars = 1200
                 )
             },
+            toolExecutor = ::executeModelToolCall,
             onTurnCompleted = { userTxt, assistantTxt ->
                 viewModelScope.launch {
                     if (userTxt.isNotBlank()) {
@@ -1251,10 +1809,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // 0. Two-step Browser Code Learning confirmation (highest priority when active)
+        // 0. Three-step Browser/Chrome Learning permission (voice/text "yes" advances steps 1->2->screen-tap; NEVER opens without tap!)
         if (_learningPermissionStep.value != LearningPermissionStep.NONE) {
             saveUserIfNeeded()
-            respondToLearningPermission(approved = isYes)
+            respondToLearningPermission(approved = isYes, fromScreenTap = false)
             return true
         }
 
@@ -1350,14 +1908,13 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     saveMessages = false
                 )
             }
-            lower.contains("open browser") || lower.contains("open the browser") || lower.contains("ব্রাউজার খোল") || isDirectWebsiteOpenIntent(lower) -> {
+            lower.contains("open browser") || lower.contains("open the browser") ||
+                lower.contains("open chrome") || lower.contains("go to chrome") ||
+                lower.contains("ব্রাউজার খোল") || isDirectWebsiteOpenIntent(lower) -> {
                 val q = extractWebsiteTargetFromCommand(trimmed)
-                executePhoneControlWithRecovery(
-                    kind = PhoneControlKind.OPEN_BROWSER,
-                    queryOrTarget = q,
-                    userPrompt = trimmed,
-                    saveMessages = false
-                )
+                viewModelScope.launch {
+                    requestOpenBrowserWithSafetyAndTap(q)
+                }
             }
             lower.startsWith("tap ") || lower.startsWith("click ") || lower.startsWith("ট্যাপ ") -> {
                 val target = extractCommandRemainder(trimmed, listOf("tap on", "tap", "click on", "click", "ট্যাপ করো", "ট্যাপ"))
@@ -1428,7 +1985,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun isCodingStudyIntent(lower: String): Boolean {
-        return lower.contains("go learn code") ||
+        val chromeLearn = ("chrome" in lower || "browser" in lower || "ব্রাউজার" in lower) &&
+            ("learn" in lower || "study" in lower || "coding" in lower || "code" in lower ||
+                "cyber" in lower || "security" in lower || "শেখ" in lower || "শিখ" in lower)
+        return chromeLearn ||
+            lower.contains("go learn code") ||
             lower.contains("learn code") ||
             lower.contains("go learn coding") ||
             lower.contains("learn coding") ||
@@ -1497,7 +2058,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun isSelfUpdateIntent(lower: String): Boolean {
-        return lower.contains("update yourself") ||
+        if ("what did you add" in lower || "what was added" in lower || "what new feature" in lower ||
+            "কী যোগ" in lower || "কি যোগ" in lower || "কী আপডেট" in lower
+        ) {
+            return false
+        }
+        val aboutPhotoOrGame = "photo" in lower || "image" in lower || "picture" in lower || "ছবি" in lower ||
+            "game" in lower || "গেম" in lower || "website" in lower || "ওয়েবসাইট" in lower
+        if (aboutPhotoOrGame && !("update yourself" in lower || "update the app" in lower || "update your app" in lower)) {
+            return false
+        }
+        val hasAddFeaturePattern = Regex("""\badd\b.*\b(feature|features|function|functions|capability)\b""").containsMatchIn(lower) ||
+            Regex("""\badd\b.+\bto (the |my |your )?(app|jarvis)\b""").containsMatchIn(lower)
+        return hasAddFeaturePattern ||
+            lower.contains("update yourself") ||
             lower.contains("update your app") ||
             lower.contains("update the app") ||
             lower.contains("update app") ||
@@ -1510,8 +2084,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             lower.contains("নিজেকে আপডেট") ||
             lower.contains("নতুন ফিচার যোগ") ||
             lower.contains("নতুন ফাংশন যোগ") ||
+            lower.contains("ফিচার অ্যাড") ||
+            lower.contains("ফিচার যোগ") ||
             lower.contains("ফাংশন যোগ") ||
             lower.contains("অ্যাপ আপডেট")
+    }
+
+    private fun isVerifiedAdditionsQueryIntent(lower: String): Boolean {
+        return lower.contains("what did you add") ||
+            lower.contains("what have you added") ||
+            lower.contains("what features did you add") ||
+            lower.contains("what was added") ||
+            lower.contains("show verified updates") ||
+            lower.contains("কী নতুন ফিচার যোগ") ||
+            lower.contains("কি নতুন ফিচার যোগ") ||
+            lower.contains("অ্যাপে কী যোগ করেছ")
     }
 
     private fun isSuggestionCheckIntent(lower: String): Boolean {
@@ -1598,6 +2185,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return true
         }
 
+        // 2b. Honest read-back query: what was actually verified & added
+        if (isVerifiedAdditionsQueryIntent(lower)) {
+            viewModelScope.launch {
+                repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed))
+                val summary = selfMaintenance.getLatestVerifiedAdditionsSummary()
+                postAssistantSystemNote(summary, speak = canUseLocalTts())
+            }
+            return true
+        }
+
         // 3. Rule 8: Suggest new feature online (never adds without owner "yes")
         if (isSuggestionCheckIntent(lower)) {
             viewModelScope.launch {
@@ -1662,17 +2259,23 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return true
         }
 
-        // 8. Open Browser or any direct website URL (always verified by WebsiteSafetyChecker!)
+        // 8. Open Chrome/Browser or any direct website URL -> ALWAYS check website safety + require user tap confirmation!
         if (lower.startsWith("open browser") || lower.startsWith("open the browser") ||
+            lower.startsWith("open chrome") || lower.startsWith("go to chrome") ||
             lower.contains("ব্রাউজার খোল") || lower.contains("ব্রাউজার চালু") || isDirectWebsiteOpenIntent(lower)
         ) {
             val query = extractWebsiteTargetFromCommand(trimmed)
-            executePhoneControlWithRecovery(
-                kind = PhoneControlKind.OPEN_BROWSER,
-                queryOrTarget = query,
-                userPrompt = trimmed,
-                saveMessages = true
-            )
+            viewModelScope.launch {
+                memoryNotesManager.appendOwnerInstruction(trimmed)
+                repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed))
+                val res = requestOpenBrowserWithSafetyAndTap(query)
+                val note = if (res.optBoolean("ok", false)) {
+                    "সাইটটি নিরাপদ যাচাই হয়েছে (${res.optString("safeUrl")})। Chrome খুলতে স্ক্রিনের অনুমতি বাটনে ট্যাপ করুন।"
+                } else {
+                    res.optString("error", "অনিরাপদ বা সন্দেহজনক হওয়ায় ব্রাউজার খোলা হয়নি।")
+                }
+                postAssistantSystemNote(note, speak = canUseLocalTts())
+            }
             return true
         }
 
@@ -2108,8 +2711,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         postAssistantSystemNote(decision.promptText, speak = speakPrompt)
     }
 
-    fun respondToLearningPermission(approved: Boolean) {
-        val decision = learningPermissionGate.handleReply(isYes = approved, isNo = !approved)
+    fun respondToLearningPermission(approved: Boolean, fromScreenTap: Boolean = false) {
+        val decision = learningPermissionGate.handleReply(
+            isYes = approved,
+            isNo = !approved,
+            fromScreenTap = fromScreenTap
+        )
         when (decision) {
             is LearningGateDecision.AskPrompt -> {
                 _learningPermissionStep.value = decision.step
@@ -2339,14 +2946,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun handleSelfUpdateOutcome(outcome: com.example.agent.SelfCorrectionOutcome<MaintenanceStatus.Finished>) {
         val finished = outcome.finalValue
+        val reallyVerified = finished != null &&
+            finished.targetFile.isNotBlank() &&
+            finished.verificationProof.isNotBlank()
         when {
-            outcome.initialSucceededDirectly && finished != null -> {
+            outcome.initialSucceededDirectly && reallyVerified && finished != null -> {
                 val linkPart = if (finished.linkUrl.isNotBlank()) "\n${finished.linkUrl}" else ""
                 val msg = "${finished.message}\n${finished.simpleSummary}$linkPart"
                 _snackbarMessage.value = finished.message
                 postAssistantSystemNote(msg, speak = canUseLocalTts())
             }
-            outcome.recovered && finished != null -> {
+            outcome.recovered && reallyVerified && finished != null -> {
                 val linkPart = if (finished.linkUrl.isNotBlank()) "\n${finished.linkUrl}" else ""
                 val msg = "${outcome.spokenMessage}\n${finished.message}\n${finished.simpleSummary}$linkPart"
                 _snackbarMessage.value = finished.message
@@ -2354,7 +2964,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 speakOutLoudAlways(outcome.spokenMessage)
             }
             else -> {
-                val failMsg = outcome.spokenMessage
+                val rawErr = outcome.spokenMessage.ifBlank { outcome.lastError.ifBlank { "Code verification did not pass." } }
+                val failMsg = if (rawErr.startsWith("I could not add this", ignoreCase = true)) {
+                    rawErr
+                } else {
+                    "I could not add this. $rawErr"
+                }
                 _snackbarMessage.value = failMsg
                 postAssistantSystemNote(failMsg, speak = false)
                 speakOutLoudAlways(failMsg)
@@ -2559,6 +3174,77 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun clearGitHubConfig() {
         gitHubStore.clearConfig()
         _snackbarMessage.value = "GitHub তথ্য মুছে ফেলা হয়েছে।"
+    }
+
+    fun openGitHubLatestApk(onOpenUrl: (String) -> Unit) {
+        val cfg = gitHubStore.config.value
+        if (!cfg.hasRepoTarget) {
+            _gitHubApkUiState.value = GitHubApkUiState.NeedsRepoSetup()
+            return
+        }
+        resolveAndOpenGitHubApk(cfg, onOpenUrl)
+    }
+
+    fun saveGitHubRepoAndOpenApk(
+        owner: String,
+        repo: String,
+        token: String,
+        onOpenUrl: (String) -> Unit
+    ) {
+        val branch = gitHubStore.config.value.branch.ifBlank { "main" }
+        gitHubStore.saveConfig(owner, repo, branch, token).onSuccess { savedCfg ->
+            resolveAndOpenGitHubApk(savedCfg, onOpenUrl)
+        }.onFailure { err ->
+            _gitHubApkUiState.value = GitHubApkUiState.NeedsRepoSetup(
+                err.message ?: "সঠিক GitHub Owner এবং Repo নাম দিন।"
+            )
+        }
+    }
+
+    fun openGitHubSetupEditor() {
+        _gitHubApkUiState.value = GitHubApkUiState.NeedsRepoSetup()
+    }
+
+    fun dismissGitHubApkUi() {
+        _gitHubApkUiState.value = GitHubApkUiState.Hidden
+    }
+
+    private fun resolveAndOpenGitHubApk(
+        cfg: GitHubRepoConfig,
+        onOpenUrl: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _gitHubApkUiState.value = GitHubApkUiState.Checking
+            val optionalToken = gitHubStore.getTokenResult().getOrNull()
+            when (val res = gitHubSyncClient.resolveLatestApkReleaseOrBuild(cfg, optionalToken)) {
+                is GitHubApkResolution.ReleaseReady -> {
+                    if (res.downloadVerified) {
+                        _gitHubApkUiState.value = GitHubApkUiState.Hidden
+                        _snackbarMessage.value = "যাচাইকৃত রিলিজ খোলা হচ্ছে (${res.releaseTag}: ${res.apkFileName})"
+                        onOpenUrl(res.releasePageUrl)
+                    } else {
+                        _gitHubApkUiState.value = GitHubApkUiState.VerifiedReleasePrompt(
+                            releasePageUrl = res.releasePageUrl,
+                            directApkUrl = res.directApkUrl,
+                            releaseTag = res.releaseTag,
+                            apkFileName = res.apkFileName,
+                            sizeBytes = res.sizeBytes,
+                            downloadVerified = false
+                        )
+                    }
+                }
+                is GitHubApkResolution.ActionsArtifactOnly -> {
+                    _gitHubApkUiState.value = GitHubApkUiState.ActionsBuildPrompt(
+                        actionsRunUrl = res.actionsRunUrl,
+                        artifactName = res.artifactName,
+                        sizeBytes = res.sizeBytes
+                    )
+                }
+                is GitHubApkResolution.Unavailable -> {
+                    _gitHubApkUiState.value = GitHubApkUiState.NeedsRepoSetup(res.reason)
+                }
+            }
+        }
     }
 
     fun scanStorageAndPrompt() {

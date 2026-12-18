@@ -2,6 +2,7 @@ package com.example.data.ai
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.util.Base64
 import com.example.data.local.AppPreferences
 import com.example.data.local.MediaAttachmentHelper
@@ -508,7 +509,9 @@ class GeminiMediaClient(
                 if (!resp.isSuccessful) {
                     throw IOException(errorMapper(resp.code, raw, "files-status"))
                 }
-                val state = JSONObject(raw).optString("state", "")
+                val json = JSONObject(raw)
+                val state = json.optString("state", "")
+                    .ifBlank { json.optJSONObject("file")?.optString("state", "").orEmpty() }
                 if (state == "ACTIVE") return fileUri
                 if (state == "FAILED") {
                     throw IOException("Gemini ফাইলটি প্রসেস করতে পারেনি। অনুগ্রহ করে অন্য ফরম্যাট চেষ্টা করুন।")
@@ -570,22 +573,81 @@ class GeminiMediaClient(
     }
 
     private fun prepareImageBytes(file: File, mimeType: String): Pair<ByteArray, String> {
-        if (file.length() <= 3_500_000L && (mimeType == "image/jpeg" || mimeType == "image/png" || mimeType == "image/webp")) {
-            return file.readBytes() to mimeType
+        val supportedDirect = mimeType.equals("image/jpeg", true) ||
+            mimeType.equals("image/png", true) ||
+            mimeType.equals("image/webp", true)
+        if (file.length() <= 3_500_000L && supportedDirect) {
+            return file.readBytes() to mimeType.lowercase(Locale.US)
         }
+        return compressBitmapFileToJpeg(file, maxDim = 2048, quality = 90) to "image/jpeg"
+    }
+
+    fun compressImageToJpegBytes(file: File, maxDim: Int = 1024, quality: Int = 78): ByteArray? {
+        if (!file.exists()) return null
+        return runCatching { compressBitmapFileToJpeg(file, maxDim, quality) }.getOrNull()
+    }
+
+    fun extractVideoKeyframesAsJpeg(videoPath: String, maxFrames: Int = 3): List<ByteArray> {
+        val file = File(videoPath)
+        if (!file.exists() || maxFrames <= 0) return emptyList()
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            val timestampsUs = if (durationMs > 600L) {
+                (0 until maxFrames).map { idx ->
+                    val frac = if (maxFrames == 1) 0.25 else (0.1 + 0.8 * idx / (maxFrames - 1))
+                    ((durationMs * frac).toLong().coerceAtLeast(0L)) * 1000L
+                }
+            } else {
+                listOf(0L)
+            }
+            val frames = mutableListOf<ByteArray>()
+            for (ts in timestampsUs) {
+                val rawBmp = retriever.getFrameAtTime(ts, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: continue
+                val scaled = scaleBitmapDown(rawBmp, 768)
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+                if (scaled !== rawBmp) scaled.recycle()
+                rawBmp.recycle()
+                frames.add(baos.toByteArray())
+            }
+            frames
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun compressBitmapFileToJpeg(file: File, maxDim: Int, quality: Int): ByteArray {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         var sampleSize = 1
-        while (bounds.outWidth / sampleSize > 2048 || bounds.outHeight / sampleSize > 2048) {
+        while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
             sampleSize *= 2
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
-            ?: return file.readBytes() to mimeType
+            ?: return file.readBytes()
+        val scaled = scaleBitmapDown(bmp, maxDim)
         val baos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 90, baos)
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+        if (scaled !== bmp) scaled.recycle()
         bmp.recycle()
-        return baos.toByteArray() to "image/jpeg"
+        return baos.toByteArray()
+    }
+
+    private fun scaleBitmapDown(bmp: Bitmap, maxDim: Int): Bitmap {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= maxDim && h <= maxDim) return bmp
+        val ratio = minOf(maxDim.toFloat() / w, maxDim.toFloat() / h)
+        val nw = (w * ratio).toInt().coerceAtLeast(1)
+        val nh = (h * ratio).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(bmp, nw, nh, true)
     }
 
     private fun extractDocxText(file: File): String {

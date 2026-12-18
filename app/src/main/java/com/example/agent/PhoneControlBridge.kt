@@ -170,11 +170,20 @@ class PhoneControlBridge(
             return PhoneActionResult(false, "Blocked unsafe website: ${safety.reason}")
         }
         JarvisAccessibilityService.markAgentAction(2000L)
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safety.checkedUrl)).apply {
+        val uri = Uri.parse(safety.checkedUrl)
+        val chromeIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            setPackage("com.android.chrome")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val launchedChrome = runCatching { appContext.startActivity(chromeIntent) }.isSuccess
+        if (launchedChrome) {
+            return PhoneActionResult(true, "নিরাপদ সাইট Chrome-এ খোলা হয়েছে: ${safety.checkedUrl}", openedUrl = safety.checkedUrl)
+        }
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, uri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return runCatching {
-            appContext.startActivity(intent)
+            appContext.startActivity(fallbackIntent)
             PhoneActionResult(true, "নিরাপদ সাইট খোলা হয়েছে: ${safety.checkedUrl}", openedUrl = safety.checkedUrl)
         }.getOrElse { err ->
             PhoneActionResult(false, "ব্রাউজার খোলা যায়নি: ${err.localizedMessage ?: "অজানা ত্রুটি"}")

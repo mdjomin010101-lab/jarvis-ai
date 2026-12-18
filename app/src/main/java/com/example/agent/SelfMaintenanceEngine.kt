@@ -20,6 +20,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,18 +53,160 @@ data class SurgicalEdit(
     val replace: String
 )
 
+data class VerifiedUpdateRecord(
+    val id: String,
+    val timestampMs: Long,
+    val request: String,
+    val targetFile: String,
+    val commitOrHash: String,
+    val verifiedSymbols: List<String>,
+    val simpleSummary: String
+)
+
+data class ReadBackVerificationResult(
+    val verified: Boolean,
+    val verifiedSymbols: List<String> = emptyList(),
+    val failureReason: String = "",
+    val proofSummary: String = ""
+)
+
+interface CodeModificationTarget {
+    val targetLabel: String
+    suspend fun listKotlinSourcePaths(): Result<List<String>>
+    suspend fun readSourceFile(path: String): Result<RepoFileContent>
+    suspend fun writeAndCommitSourceFile(
+        path: String,
+        preEditSha: String,
+        newContent: String,
+        commitMessage: String
+    ): Result<String>
+    suspend fun verifyRemoteBuildIfApplicable(commitSha: String): CiBuildVerification
+}
+
+private class GitHubCodeTarget(
+    private val gitHubClient: GitHubSelfSyncClient,
+    private val ghConfig: com.example.data.local.GitHubRepoConfig,
+    private val ghToken: String
+) : CodeModificationTarget {
+    override val targetLabel: String = "GitHub (${ghConfig.owner}/${ghConfig.repo}@${ghConfig.branch})"
+
+    override suspend fun listKotlinSourcePaths(): Result<List<String>> =
+        gitHubClient.listKotlinSourcePaths(ghConfig, ghToken)
+
+    override suspend fun readSourceFile(path: String): Result<RepoFileContent> =
+        gitHubClient.fetchFileContent(ghConfig, ghToken, path)
+
+    override suspend fun writeAndCommitSourceFile(
+        path: String,
+        preEditSha: String,
+        newContent: String,
+        commitMessage: String
+    ): Result<String> = gitHubClient.commitFileUpdate(
+        config = ghConfig,
+        token = ghToken,
+        path = path,
+        sha = preEditSha,
+        newContent = newContent,
+        commitMessage = commitMessage
+    )
+
+    override suspend fun verifyRemoteBuildIfApplicable(commitSha: String): CiBuildVerification =
+        gitHubClient.waitForCiBuildVerification(
+            config = ghConfig,
+            token = ghToken,
+            expectedCommitSha = commitSha
+        )
+}
+
+private class LocalDirectoryCodeTarget(
+    private val workspaceRoot: File
+) : CodeModificationTarget {
+    override val targetLabel: String = "Local Project (${workspaceRoot.name})"
+
+    override suspend fun listKotlinSourcePaths(): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseRoot = workspaceRoot.canonicalFile
+            val javaDir = File(baseRoot, "app/src/main/java/com/example")
+            val scanRoot = if (javaDir.isDirectory) javaDir else baseRoot
+            scanRoot.walkTopDown()
+                .filter { it.isFile && it.extension == "kt" }
+                .map { it.canonicalFile.relativeTo(baseRoot).invariantSeparatorsPath }
+                .sorted()
+                .toList()
+        }
+    }
+
+    override suspend fun readSourceFile(path: String): Result<RepoFileContent> = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = resolveSafeFile(path)
+            if (!file.isFile) throw IOException("ফাইল পাওয়া যায়নি: $path")
+            val content = file.readText(Charsets.UTF_8)
+            RepoFileContent(path = path, content = content, sha = SelfMaintenanceEngine.sha256Hex(content))
+        }
+    }
+
+    override suspend fun writeAndCommitSourceFile(
+        path: String,
+        preEditSha: String,
+        newContent: String,
+        commitMessage: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = resolveSafeFile(path)
+            if (!file.isFile) throw IOException("ফাইল পাওয়া যায়নি: $path")
+            val currentContent = file.readText(Charsets.UTF_8)
+            val currentSha = SelfMaintenanceEngine.sha256Hex(currentContent)
+            if (currentSha != preEditSha) {
+                throw IOException("ফাইলটি এর মধ্যে পরিবর্তিত হয়েছে (SHA mismatch); নিরাপদ থাকতে লেখা বাতিল করা হলো।")
+            }
+            file.writeText(newContent, Charsets.UTF_8)
+            SelfMaintenanceEngine.sha256Hex(newContent)
+        }
+    }
+
+    override suspend fun verifyRemoteBuildIfApplicable(commitSha: String): CiBuildVerification {
+        return CiBuildVerification(
+            verified = true,
+            statusText = "প্রজেক্টের Kotlin ফাইলে সরাসরি পরিবর্তন সেভ ও রিড-ব্যাক যাচাই সম্পন্ন হয়েছে।",
+            runUrl = "",
+            ciCompleted = false,
+            buildPassed = false,
+            hasWorkflowRun = false
+        )
+    }
+
+    private fun resolveSafeFile(relativePath: String): File {
+        val clean = relativePath.trim().trimStart('/')
+        val base = workspaceRoot.canonicalFile
+        val target = File(base, clean).canonicalFile
+        if (!target.path.startsWith(base.path + File.separator) && target != base) {
+            throw SecurityException("Path traversal blocked: $relativePath")
+        }
+        return target
+    }
+}
+
 sealed interface MaintenanceStatus {
     data object Idle : MaintenanceStatus
     data class Working(val message: String) : MaintenanceStatus
-    data class Finished(val message: String, val simpleSummary: String, val linkUrl: String = "") : MaintenanceStatus
+    data class Finished(
+        val message: String,
+        val simpleSummary: String,
+        val linkUrl: String = "",
+        val targetFile: String = "",
+        val verifiedSymbols: List<String> = emptyList(),
+        val verificationProof: String = ""
+    ) : MaintenanceStatus
     data class Failed(val message: String) : MaintenanceStatus
 }
 
 /**
  * Implements Owner Rules 7, 8, 9, and 10:
- * - Self-updating inside own codebase with backup before every edit and CI/patch test (never installs APK itself)
+ * - Real, verified self-updating inside own codebase (GitHub repo or writable local workspace),
+ *   creating a backup before every edit and ALWAYS re-reading the target file after saving to verify
+ *   the requested feature was genuinely added. Never claims "Update finished." unless verification passes.
  * - Periodic online new-feature suggestions ("Should I add this?" + no repeat when "no")
- * - Permission-gated bug fixing ("Fix finished." after test; never fixes silently)
+ * - Permission-gated bug fixing ("Fix finished." only after verified code fix)
  * - Strict owner permission lock over every change, add, delete, or install action
  */
 class SelfMaintenanceEngine(
@@ -72,13 +215,18 @@ class SelfMaintenanceEngine(
     private val preferences: AppPreferences,
     private val gitHubStore: GitHubCredentialStore,
     private val memoryNotesManager: MemoryNotesManager,
-    private val diagnosticsMonitor: AppDiagnosticsMonitor
+    private val diagnosticsMonitor: AppDiagnosticsMonitor,
+    private val gitHubClient: GitHubSelfSyncClient = GitHubSelfSyncClient(),
+    private val localWorkspaceDir: File? = null,
+    private val modelCaller: (suspend (prompt: String, maxTokens: Int, temperature: Double) -> String?)? = null,
+    private val gitHubAuthProvider: () -> Pair<com.example.data.local.GitHubRepoConfig, String?> = {
+        gitHubStore.config.value to gitHubStore.getTokenResult().getOrNull()
+    }
 ) {
     private val appContext = context.applicationContext
     private val backupsDir = File(appContext.filesDir, "jarvis_backups").apply { mkdirs() }
-    private val patchesDir = File(appContext.filesDir, "jarvis_patches").apply { mkdirs() }
+    private val verifiedUpdatesFile = File(appContext.filesDir, VERIFIED_UPDATES_FILE)
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val gitHubClient = GitHubSelfSyncClient()
     private val timeFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
 
     private val client = OkHttpClient.Builder()
@@ -98,6 +246,9 @@ class SelfMaintenanceEngine(
 
     private val _backups = MutableStateFlow<List<BackupRecord>>(loadBackupsList())
     val backups: StateFlow<List<BackupRecord>> = _backups.asStateFlow()
+
+    private val _verifiedUpdates = MutableStateFlow<List<VerifiedUpdateRecord>>(loadVerifiedUpdates())
+    val verifiedUpdates: StateFlow<List<VerifiedUpdateRecord>> = _verifiedUpdates.asStateFlow()
 
     private val _pendingSuggestion = MutableStateFlow<FeatureSuggestion?>(null)
     val pendingSuggestion: StateFlow<FeatureSuggestion?> = _pendingSuggestion.asStateFlow()
@@ -162,8 +313,7 @@ class SelfMaintenanceEngine(
             val stamp = timeFormat.format(Date(now))
             val id = "backup_$stamp"
 
-            val ghConfig = gitHubStore.config.value
-            val ghToken = gitHubStore.getTokenResult().getOrNull()
+            val (ghConfig, ghToken) = gitHubAuthProvider()
             var branchName = ""
             if (ghConfig.isConfigured && !ghToken.isNullOrBlank()) {
                 val created = gitHubClient.createBackupBranch(ghConfig, ghToken, "backup/jarvis-$stamp")
@@ -223,10 +373,22 @@ class SelfMaintenanceEngine(
         }
     }
 
+    private suspend fun resolveWritableCodeTarget(): CodeModificationTarget? {
+        val (ghConfig, ghToken) = gitHubAuthProvider()
+        if (ghConfig.isConfigured && !ghToken.isNullOrBlank()) {
+            return GitHubCodeTarget(gitHubClient, ghConfig, ghToken)
+        }
+        val localDir = localWorkspaceDir?.takeIf { it.isDirectory }
+        if (localDir != null) {
+            return LocalDirectoryCodeTarget(localDir)
+        }
+        return null
+    }
+
     /**
      * Executes Rule 7 self-updating (after explicit owner permission).
-     * Always creates backup before editing, tests the change, logs to memory notes,
-     * stops cleanly, and NEVER auto-installs the APK.
+     * Never writes fake patch notes or claims "Update finished." unless real source files were
+     * edited AND re-read verification confirms the new code is genuinely present.
      */
     suspend fun executeApprovedSelfUpdate(updateDescription: String): MaintenanceStatus = withContext(Dispatchers.IO) {
         _pendingUpdateApproval.value = null
@@ -235,44 +397,45 @@ class SelfMaintenanceEngine(
         _status.value = MaintenanceStatus.Working("আগের ভার্সনের ব্যাকআপ সেভ করছি...")
 
         val backup = createBackupSnapshot("Before update: ${updateDescription.take(40)}").getOrElse { err ->
-            val fail = MaintenanceStatus.Failed("ব্যাকআপ নেওয়া যায়নি, তাই আপডেট থামানো হলো: ${err.message}")
+            val fail = MaintenanceStatus.Failed("I could not add this: backup failed (${err.message})")
             _status.value = fail
             return@withContext fail
         }
 
-        val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
-            val fail = MaintenanceStatus.Failed(err.message ?: "Settings-এ Gemini API Key দিন।")
+        val target = resolveWritableCodeTarget()
+        if (target == null) {
+            val reason = "I could not add this: No writable code repository is connected. Add your GitHub repo and token in Agent Settings so JARVIS can edit real source files and verify them."
+            memoryNotesManager.appendSelfUpdateLog("Self-Update", updateDescription, backup.id, reason)
+            val fail = MaintenanceStatus.Failed(reason)
             _status.value = fail
             return@withContext fail
         }
 
-        val ghConfig = gitHubStore.config.value
-        val ghToken = gitHubStore.getTokenResult().getOrNull()
-
-        return@withContext if (ghConfig.isConfigured && !ghToken.isNullOrBlank()) {
-            performGitHubSelfChange(
-                kindLabel = "Self-Update",
-                finishedBanner = "Update finished.",
-                requestPrompt = updateDescription,
-                backup = backup,
-                apiKey = apiKey,
-                ghConfig = ghConfig,
-                ghToken = ghToken
-            )
+        val apiKey = if (modelCaller != null) {
+            secureKeyStore.getApiKeyResult().getOrDefault("")
         } else {
-            performLocalSelfPatch(
-                kindLabel = "Self-Update",
-                finishedBanner = "Update finished.",
-                requestPrompt = updateDescription,
-                backup = backup,
-                apiKey = apiKey
-            )
+            secureKeyStore.getApiKeyResult().getOrElse { err ->
+                val reason = "I could not add this: ${err.message ?: "Missing Gemini API Key in Settings."}"
+                val fail = MaintenanceStatus.Failed(reason)
+                _status.value = fail
+                return@withContext fail
+            }
         }
+
+        return@withContext performRealCodeSelfChange(
+            target = target,
+            kindLabel = "Self-Update",
+            finishedBanner = "Update finished.",
+            requestPrompt = updateDescription,
+            backup = backup,
+            apiKey = apiKey
+        )
     }
 
     /**
      * Runs an approved self-update with automatic up-to-3-strategy self-correction ONLY if the
      * initial fast surgical update fails (zero slowdown when initial update succeeds cleanly).
+     * Never masks failure with fake markdown notes or unverified "Update finished." claims.
      */
     suspend fun executeApprovedSelfUpdateWithRecovery(
         updateDescription: String,
@@ -284,22 +447,7 @@ class SelfMaintenanceEngine(
         _status.value = MaintenanceStatus.Working("আগের ভার্সনের ব্যাকআপ সেভ করছি...")
 
         val backup = createBackupSnapshot("Before update: ${updateDescription.take(40)}").getOrElse { err ->
-            val reason = err.message ?: "Backup creation failed"
-            val fail = MaintenanceStatus.Failed("ব্যাকআপ নেওয়া যায়নি, তাই আপডেট থামানো হলো: $reason")
-            _status.value = fail
-            return@withContext SelfCorrectionOutcome(
-                recovered = false,
-                initialSucceededDirectly = false,
-                finalValue = null,
-                likelyReason = reason,
-                triedApproaches = emptyList(),
-                lastError = reason,
-                spokenMessage = "App update stopped because backup failed: $reason"
-            )
-        }
-
-        val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
-            val reason = err.message ?: "Missing Gemini API key"
+            val reason = "I could not add this: backup creation failed (${err.message ?: "error"})."
             val fail = MaintenanceStatus.Failed(reason)
             _status.value = fail
             return@withContext SelfCorrectionOutcome(
@@ -309,13 +457,45 @@ class SelfMaintenanceEngine(
                 likelyReason = reason,
                 triedApproaches = emptyList(),
                 lastError = reason,
-                spokenMessage = "App update stopped because $reason"
+                spokenMessage = reason
             )
         }
 
-        val ghConfig = gitHubStore.config.value
-        val ghToken = gitHubStore.getTokenResult().getOrNull()
-        val useGitHub = ghConfig.isConfigured && !ghToken.isNullOrBlank()
+        val target = resolveWritableCodeTarget()
+        if (target == null) {
+            val reason = "I could not add this: No writable code repository is connected. Configure your GitHub repo and token in Agent Settings first (a compiled Android app cannot edit its own code on-device without source access)."
+            memoryNotesManager.appendSelfUpdateLog("Self-Update", updateDescription, backup.id, reason)
+            val fail = MaintenanceStatus.Failed(reason)
+            _status.value = fail
+            return@withContext SelfCorrectionOutcome(
+                recovered = false,
+                initialSucceededDirectly = false,
+                finalValue = null,
+                likelyReason = reason,
+                triedApproaches = emptyList(),
+                lastError = reason,
+                spokenMessage = reason
+            )
+        }
+
+        val apiKey = if (modelCaller != null) {
+            secureKeyStore.getApiKeyResult().getOrDefault("")
+        } else {
+            secureKeyStore.getApiKeyResult().getOrElse { err ->
+                val reason = "I could not add this: ${err.message ?: "Missing Gemini API key"}"
+                val fail = MaintenanceStatus.Failed(reason)
+                _status.value = fail
+                return@withContext SelfCorrectionOutcome(
+                    recovered = false,
+                    initialSucceededDirectly = false,
+                    finalValue = null,
+                    likelyReason = reason,
+                    triedApproaches = emptyList(),
+                    lastError = reason,
+                    spokenMessage = reason
+                )
+            }
+        }
 
         fun statusToAttempt(res: MaintenanceStatus): CorrectionAttemptResult<MaintenanceStatus.Finished> = when (res) {
             is MaintenanceStatus.Finished -> CorrectionAttemptResult(success = true, value = res)
@@ -323,111 +503,88 @@ class SelfMaintenanceEngine(
             else -> CorrectionAttemptResult(success = false, errorReason = "Update did not complete.")
         }
 
-        correctionEngine.executeWithSelfCorrection(
+        val outcome = correctionEngine.executeWithSelfCorrection(
             taskName = "App Update",
             userGoal = updateDescription,
-            initialSignature = "update_primary_${if (useGitHub) "github" else "local"}",
-            attemptTimeoutMs = 35_000L,
+            initialSignature = "update_primary_real_code",
+            attemptTimeoutMs = 45_000L,
             initialAttempt = {
-                val res = if (useGitHub) {
-                    performGitHubSelfChange(
-                        kindLabel = "Self-Update",
-                        finishedBanner = "Update finished.",
-                        requestPrompt = updateDescription,
-                        backup = backup,
-                        apiKey = apiKey,
-                        ghConfig = ghConfig,
-                        ghToken = ghToken!!
-                    )
-                } else {
-                    performLocalSelfPatch(
-                        kindLabel = "Self-Update",
-                        finishedBanner = "Update finished.",
-                        requestPrompt = updateDescription,
-                        backup = backup,
-                        apiKey = apiKey
-                    )
-                }
+                val res = performRealCodeSelfChange(
+                    target = target,
+                    kindLabel = "Self-Update",
+                    finishedBanner = "Update finished.",
+                    requestPrompt = updateDescription,
+                    backup = backup,
+                    apiKey = apiKey
+                )
                 statusToAttempt(res)
             },
             buildAlternativeStrategies = { _, _ ->
-                buildList {
-                    if (useGitHub && !ghToken.isNullOrBlank()) {
-                        add(
-                            RecoveryStrategy(
-                                signature = "update_retry_github_strict_anchor",
-                                label = "re-targeting exact function signature on GitHub"
-                            ) { hint ->
-                                val res = performGitHubSelfChange(
-                                    kindLabel = "Self-Update (Retry 1)",
-                                    finishedBanner = "Update finished.",
-                                    requestPrompt = "$updateDescription\nImportant retry hint: $hint. Pick the smallest exact existing lines to anchor the edit.",
-                                    backup = backup,
-                                    apiKey = apiKey,
-                                    ghConfig = ghConfig,
-                                    ghToken = ghToken
-                                )
-                                statusToAttempt(res)
-                            }
+                listOf(
+                    RecoveryStrategy(
+                        signature = "update_retry_strict_anchor",
+                        label = "re-targeting exact existing lines in source file"
+                    ) { hint ->
+                        val res = performRealCodeSelfChange(
+                            target = target,
+                            kindLabel = "Self-Update (Retry 1)",
+                            finishedBanner = "Update finished.",
+                            requestPrompt = "$updateDescription\nImportant retry fix: $hint. Copy exact existing lines from the file as the search anchor and verify the new function/logic is actually added.",
+                            backup = backup,
+                            apiKey = apiKey
                         )
-                        add(
-                            RecoveryStrategy(
-                                signature = "update_retry_github_alt_file",
-                                label = "placing new function in SelfMaintenanceEngine helper"
-                            ) { _ ->
-                                val res = performGitHubSelfChange(
-                                    kindLabel = "Self-Update (Retry 2)",
-                                    finishedBanner = "Update finished.",
-                                    requestPrompt = "$updateDescription (Add as a clean helper method without altering complex existing UI code)",
-                                    backup = backup,
-                                    apiKey = apiKey,
-                                    ghConfig = ghConfig,
-                                    ghToken = ghToken,
-                                    preferredTargetFile = "app/src/main/java/com/example/agent/SelfMaintenanceEngine.kt"
-                                )
-                                statusToAttempt(res)
-                            }
+                        statusToAttempt(res)
+                    },
+                    RecoveryStrategy(
+                        signature = "update_retry_helper_target",
+                        label = "adding new function cleanly inside SelfMaintenanceEngine helper"
+                    ) { _ ->
+                        val res = performRealCodeSelfChange(
+                            target = target,
+                            kindLabel = "Self-Update (Retry 2)",
+                            finishedBanner = "Update finished.",
+                            requestPrompt = "$updateDescription (Implement as a clean, working public helper function or property inside this file without altering fragile UI layout)",
+                            backup = backup,
+                            apiKey = apiKey,
+                            preferredTargetFile = "app/src/main/java/com/example/agent/SelfMaintenanceEngine.kt"
                         )
+                        statusToAttempt(res)
+                    },
+                    RecoveryStrategy(
+                        signature = "update_retry_compact_complete",
+                        label = "writing compact self-contained Kotlin implementation"
+                    ) { _ ->
+                        val res = performRealCodeSelfChange(
+                            target = target,
+                            kindLabel = "Self-Update (Retry 3)",
+                            finishedBanner = "Update finished.",
+                            requestPrompt = "Write one concise, complete, non-stub Kotlin implementation for: $updateDescription",
+                            backup = backup,
+                            apiKey = apiKey
+                        )
+                        statusToAttempt(res)
                     }
-                    add(
-                        RecoveryStrategy(
-                            signature = "update_retry_local_minimal_patch",
-                            label = "generating minimal standalone Kotlin patch locally"
-                        ) { hint ->
-                            val res = performLocalSelfPatch(
-                                kindLabel = "Self-Update (Local Patch)",
-                                finishedBanner = "Update finished.",
-                                requestPrompt = "$updateDescription\nContext: $hint",
-                                backup = backup,
-                                apiKey = apiKey
-                            )
-                            statusToAttempt(res)
-                        }
-                    )
-                    add(
-                        RecoveryStrategy(
-                            signature = "update_retry_local_simplified",
-                            label = "creating simplified fallback helper function patch"
-                        ) { _ ->
-                            val res = performLocalSelfPatch(
-                                kindLabel = "Self-Update (Simplified Helper)",
-                                finishedBanner = "Update finished.",
-                                requestPrompt = "Write one concise self-contained Kotlin helper function for: $updateDescription",
-                                backup = backup,
-                                apiKey = apiKey
-                            )
-                            statusToAttempt(res)
-                        }
-                    )
-                }
+                )
             }
         )
+
+        if (!outcome.recovered || outcome.finalValue == null) {
+            val honestReason = "I could not add this: ${outcome.likelyReason.ifBlank { outcome.lastError }}"
+            _status.value = MaintenanceStatus.Failed(honestReason)
+            memoryNotesManager.appendSelfUpdateLog(
+                kind = "Self-Update Failed",
+                summary = updateDescription,
+                backupRef = backup.gitBranchName.ifBlank { backup.id },
+                outcome = honestReason
+            )
+            return@withContext outcome.copy(spokenMessage = honestReason)
+        }
+        outcome
     }
 
     /**
      * Executes Rule 9 bug fixing (after explicit owner permission).
-     * Always creates backup before fixing, verifies, logs to memory notes,
-     * says "Fix finished.", and waits for owner to install.
+     * Never claims "Fix finished." unless a real codebase edit passed read-back verification.
      */
     suspend fun executeApprovedProblemFix(problem: DetectedProblem): MaintenanceStatus = withContext(Dispatchers.IO) {
         _pendingProblemFix.value = null
@@ -436,58 +593,43 @@ class SelfMaintenanceEngine(
         _status.value = MaintenanceStatus.Working("সমস্যা ঠিক করার আগে ব্যাকআপ নিচ্ছি...")
 
         val backup = createBackupSnapshot("Before fix: ${problem.title.take(40)}").getOrElse { err ->
-            val fail = MaintenanceStatus.Failed("ব্যাকআপ নেওয়া যায়নি, তাই ফিক্স শুরু করা হয়নি: ${err.message}")
+            val fail = MaintenanceStatus.Failed("I could not fix this: backup failed (${err.message})")
             _status.value = fail
             return@withContext fail
         }
 
-        val apiKey = secureKeyStore.getApiKeyResult().getOrNull()
-        val ghConfig = gitHubStore.config.value
-        val ghToken = gitHubStore.getTokenResult().getOrNull()
-
-        if (ghConfig.isConfigured && !ghToken.isNullOrBlank() && !apiKey.isNullOrBlank()) {
-            val result = performGitHubSelfChange(
-                kindLabel = "Bug Fix (${problem.title})",
-                finishedBanner = "Fix finished.",
-                requestPrompt = "Fix this app issue in ${problem.suspectedFile}: ${problem.simpleExplanation}. Details: ${problem.technicalDetail}",
-                backup = backup,
-                apiKey = apiKey,
-                ghConfig = ghConfig,
-                ghToken = ghToken,
-                preferredTargetFile = problem.suspectedFile
+        val target = resolveWritableCodeTarget()
+        if (target == null) {
+            val fail = MaintenanceStatus.Failed(
+                "I could not fix this: No writable GitHub repo or source workspace is connected (backup saved: ${backup.id})."
             )
-            if (result is MaintenanceStatus.Finished) {
-                diagnosticsMonitor.resolveProblem(problem.id)
-            }
-            return@withContext result
+            _status.value = fail
+            return@withContext fail
         }
 
-        // Safe local verification & patch preparation
-        _status.value = MaintenanceStatus.Working("লোকাল প্যাচ ও যাচাই চলছে...")
-        val summaryText = if (!apiKey.isNullOrBlank()) {
-            val localPatch = performLocalSelfPatch(
-                kindLabel = "Bug Fix (${problem.title})",
-                finishedBanner = "Fix finished.",
-                requestPrompt = "Fix issue: ${problem.simpleExplanation}\nTechnical detail: ${problem.technicalDetail}",
-                backup = backup,
-                apiKey = apiKey
-            )
-            if (localPatch is MaintenanceStatus.Finished) {
-                diagnosticsMonitor.resolveProblem(problem.id)
-            }
-            return@withContext localPatch
+        val apiKey = if (modelCaller != null) {
+            secureKeyStore.getApiKeyResult().getOrDefault("")
         } else {
-            "সমস্যাটির সমাধান নোট ও ব্যাকআপ (${backup.id}) সংরক্ষিত হয়েছে।"
+            secureKeyStore.getApiKeyResult().getOrElse { err ->
+                val fail = MaintenanceStatus.Failed("I could not fix this: ${err.message ?: "Missing Gemini API Key."}")
+                _status.value = fail
+                return@withContext fail
+            }
         }
 
-        diagnosticsMonitor.resolveProblem(problem.id)
-        memoryNotesManager.appendSelfUpdateLog("Bug Fix (${problem.title})", summaryText, backup.id, "Fix finished.")
-        val done = MaintenanceStatus.Finished(
-            message = "Fix finished.",
-            simpleSummary = summaryText
+        val result = performRealCodeSelfChange(
+            target = target,
+            kindLabel = "Bug Fix (${problem.title})",
+            finishedBanner = "Fix finished.",
+            requestPrompt = "Fix this app issue in ${problem.suspectedFile}: ${problem.simpleExplanation}. Details: ${problem.technicalDetail}",
+            backup = backup,
+            apiKey = apiKey,
+            preferredTargetFile = problem.suspectedFile
         )
-        _status.value = done
-        done
+        if (result is MaintenanceStatus.Finished) {
+            diagnosticsMonitor.resolveProblem(problem.id)
+        }
+        return@withContext result
     }
 
     /**
@@ -576,41 +718,47 @@ class SelfMaintenanceEngine(
         )?.trim()?.takeIf { it.isNotBlank() } ?: localText
     }
 
-    private suspend fun performGitHubSelfChange(
+    private suspend fun performRealCodeSelfChange(
+        target: CodeModificationTarget,
         kindLabel: String,
         finishedBanner: String,
         requestPrompt: String,
         backup: BackupRecord,
         apiKey: String,
-        ghConfig: com.example.data.local.GitHubRepoConfig,
-        ghToken: String,
         preferredTargetFile: String = ""
     ): MaintenanceStatus {
-        _status.value = MaintenanceStatus.Working("নিজের প্রজেক্ট ফাইল পড়া হচ্ছে...")
-        val sourcePaths = gitHubClient.listKotlinSourcePaths(ghConfig, ghToken).getOrElse { err ->
-            val fail = MaintenanceStatus.Failed("প্রজেক্ট ফাইল পড়া যায়নি: ${err.message}")
+        _status.value = MaintenanceStatus.Working("প্রজেক্টের Kotlin সোর্স ফাইল পড়া হচ্ছে (${target.targetLabel})...")
+        val sourcePaths = target.listKotlinSourcePaths().getOrElse { err ->
+            val fail = MaintenanceStatus.Failed("I could not add this: could not list project files (${err.message}).")
+            _status.value = fail
+            return fail
+        }
+        if (sourcePaths.isEmpty()) {
+            val fail = MaintenanceStatus.Failed("I could not add this: no Kotlin source files found in ${target.targetLabel}.")
             _status.value = fail
             return fail
         }
 
-        val choosePrompt = """
-            Choose the ONE best Kotlin file from this JARVIS Android project to update for the request below.
-            Reply ONLY with the exact file path from the list.
-            Files:
-            ${sourcePaths.joinToString("\n")}
+        val targetPath = if (preferredTargetFile.isNotBlank() && sourcePaths.any { it == preferredTargetFile }) {
+            preferredTargetFile
+        } else {
+            val choosePrompt = """
+                Choose the ONE best Kotlin file from this JARVIS Android project to update for the request below.
+                Reply ONLY with the exact file path from the list.
+                Files:
+                ${sourcePaths.joinToString("\n")}
 
-            Preferred hint: ${preferredTargetFile.ifBlank { "None" }}
-            Request: $requestPrompt
-        """.trimIndent()
+                Preferred hint: ${preferredTargetFile.ifBlank { "None" }}
+                Request: $requestPrompt
+            """.trimIndent()
+            val chosenRaw = invokeModelText(apiKey, choosePrompt, maxOutputTokens = 120, temperature = 0.0).orEmpty().trim()
+            sourcePaths.firstOrNull { chosenRaw.contains(it) }
+                ?: sourcePaths.firstOrNull { it.endsWith("JarvisViewModel.kt") }
+                ?: sourcePaths.first()
+        }
 
-        val chosenRaw = callGeminiSimple(apiKey, choosePrompt, maxOutputTokens = 120, temperature = 0.0).orEmpty().trim()
-        val targetPath = sourcePaths.firstOrNull { chosenRaw.contains(it) }
-            ?: sourcePaths.firstOrNull { it.endsWith("JarvisViewModel.kt") }
-            ?: sourcePaths.firstOrNull()
-            ?: return MaintenanceStatus.Failed("আপডেট করার মতো Kotlin ফাইল পাওয়া যায়নি।").also { _status.value = it }
-
-        val repoFile = gitHubClient.fetchFileContent(ghConfig, ghToken, targetPath).getOrElse { err ->
-            val fail = MaintenanceStatus.Failed("GitHub থেকে ফাইল পড়া যায়নি: ${err.message}")
+        val preEditFile = target.readSourceFile(targetPath).getOrElse { err ->
+            val fail = MaintenanceStatus.Failed("I could not add this: could not read $targetPath (${err.message}).")
             _status.value = fail
             return fail
         }
@@ -620,11 +768,12 @@ class SelfMaintenanceEngine(
         val editPrompt = """
             Make a SMALL surgical edit inside ONLY `$targetPath` for the owner's request.
             RULES:
-            1. Do NOT rewrite the whole file. Return ONLY minimal search-and-replace hunks needed for the new function or fix.
-            2. Keep all safety/permission/memory/voice rules intact. Never hardcode secrets or auto-install APKs.
-            3. Each "search" string MUST copy exact existing lines from the file (enough to match uniquely).
-            4. Output ONLY strict JSON:
-            {"simpleSummary":"1 short sentence explaining what was added/updated","edits":[{"search":"exact existing lines","replace":"updated small snippet with new function/change"}]}
+            1. Do NOT rewrite the whole file. Return ONLY minimal search-and-replace hunks adding the real working code.
+            2. Do NOT add comments/TODOs alone — add complete, valid Kotlin functions/logic that actually perform the requested feature.
+            3. Keep all safety/permission/memory/voice rules intact. Never hardcode secrets or auto-install APKs.
+            4. Each "search" string MUST copy exact existing lines from the file (enough to match uniquely).
+            5. Output ONLY strict JSON:
+            {"simpleSummary":"1 short sentence explaining what was added/updated","edits":[{"search":"exact existing lines","replace":"updated small snippet with new working function/change"}]}
 
             Owner Preferences & Memory:
             $notes
@@ -634,16 +783,16 @@ class SelfMaintenanceEngine(
 
             Current File (`$targetPath`):
             ```kotlin
-            ${repoFile.content}
+            ${preEditFile.content}
             ```
         """.trimIndent()
 
-        val editRaw = callGeminiSimple(apiKey, editPrompt, maxOutputTokens = 2048, temperature = 0.2)
-            ?: return MaintenanceStatus.Failed("কোড আপডেট তৈরি করা যায়নি।").also { _status.value = it }
+        val editRaw = invokeModelText(apiKey, editPrompt, maxOutputTokens = 2048, temperature = 0.2)
+            ?: return MaintenanceStatus.Failed("I could not add this: AI did not return a code edit.").also { _status.value = it }
         val editJson = extractJsonObject(editRaw)
-            ?: return MaintenanceStatus.Failed("সঠিক আপডেট ফরম্যাট পাওয়া যায়নি।").also { _status.value = it }
+            ?: return MaintenanceStatus.Failed("I could not add this: invalid JSON edit response.").also { _status.value = it }
         val simpleSummary = editJson.optString("simpleSummary", requestPrompt)
-            .ifBlank { "কোড আপডেট সম্পন্ন হয়েছে।" }
+            .ifBlank { "Added requested Kotlin implementation." }
 
         val editsArray = editJson.optJSONArray("edits")
         val parsedEdits = mutableListOf<SurgicalEdit>()
@@ -656,33 +805,53 @@ class SelfMaintenanceEngine(
             }
         }
 
-        val updatedCode = applySurgicalEdits(repoFile.content, parsedEdits).getOrElse { err ->
-            val fail = MaintenanceStatus.Failed("সার্জিক্যাল এডিট প্রয়োগ করা যায়নি (মূল ফাইল অক্ষত আছে): ${err.message}")
+        val updatedCode = applySurgicalEdits(preEditFile.content, parsedEdits).getOrElse { err ->
+            val fail = MaintenanceStatus.Failed("I could not add this: surgical edit could not be applied (${err.message}).")
             _status.value = fail
             return fail
         }
 
-        if (!updatedCode.contains("package com.example") || updatedCode.length < 40) {
-            val fail = MaintenanceStatus.Failed("নিরাপত্তা যাচাইয়ে কোড অসম্পূর্ণ পাওয়া গেছে; মূল ফাইল অক্ষত রাখা হয়েছে।")
+        val syntaxErr = validateKotlinSyntaxStructure(updatedCode)
+        if (syntaxErr != null) {
+            val fail = MaintenanceStatus.Failed("I could not add this: edited Kotlin code failed syntax verification ($syntaxErr).")
             _status.value = fail
             return fail
         }
 
-        _status.value = MaintenanceStatus.Working("GitHub-এ সেভ ও টেস্ট বিল্ড যাচাই হচ্ছে...")
-        gitHubClient.commitFileUpdate(
-            config = ghConfig,
-            token = ghToken,
+        _status.value = MaintenanceStatus.Working("কোড সেভ করে ফাইল আবার পড়ে যাচাই করছি...")
+        val commitSha = target.writeAndCommitSourceFile(
             path = targetPath,
-            sha = repoFile.sha,
+            preEditSha = preEditFile.sha,
             newContent = updatedCode,
             commitMessage = "JARVIS $kindLabel: ${simpleSummary.take(72)}"
         ).getOrElse { err ->
-            val fail = MaintenanceStatus.Failed("GitHub-এ আপডেট সেভ করা যায়নি: ${err.message}")
+            val fail = MaintenanceStatus.Failed("I could not add this: could not save updated code (${err.message}).")
             _status.value = fail
             return fail
         }
 
-        val ciResult = gitHubClient.waitForCiBuildVerification(ghConfig, ghToken)
+        // MANDATORY POST-UPDATE READ-BACK CHECK: re-read from actual file/repo, NEVER trust memory!
+        _status.value = MaintenanceStatus.Working("ফাইল রিড-ব্যাক চেক: নতুন ফিচার কোডে সত্যিই আছে কিনা যাচাই হচ্ছে...")
+        val reReadFile = target.readSourceFile(targetPath).getOrElse { err ->
+            val fail = MaintenanceStatus.Failed("I could not add this: read-back failed for $targetPath (${err.message}).")
+            _status.value = fail
+            return fail
+        }
+
+        val readBackCheck = verifyCommittedFeatureInReadBack(
+            requestPrompt = requestPrompt,
+            preEditFile = preEditFile,
+            reReadFile = reReadFile,
+            appliedEdits = parsedEdits,
+            apiKey = apiKey
+        )
+        if (!readBackCheck.verified) {
+            val fail = MaintenanceStatus.Failed("I could not add this: ${readBackCheck.failureReason}")
+            _status.value = fail
+            return fail
+        }
+
+        val ciResult = target.verifyRemoteBuildIfApplicable(commitSha)
         if (!ciResult.verified) {
             memoryNotesManager.appendSelfUpdateLog(
                 kind = kindLabel,
@@ -690,76 +859,184 @@ class SelfMaintenanceEngine(
                 backupRef = backup.gitBranchName.ifBlank { backup.id },
                 outcome = "Build verification failed — backup preserved"
             )
-            val fail = MaintenanceStatus.Failed("${ciResult.statusText} (${ciResult.runUrl})")
+            val fail = MaintenanceStatus.Failed("I could not add this: ${ciResult.statusText} (${ciResult.runUrl})")
             _status.value = fail
             return fail
         }
 
+        val verifiedListText = readBackCheck.verifiedSymbols.joinToString(", ").ifBlank { targetPath }
+        val logSummary = "$simpleSummary [Verified file: $targetPath | Added: $verifiedListText]"
         memoryNotesManager.appendSelfUpdateLog(
             kind = kindLabel,
-            summary = simpleSummary,
+            summary = logSummary,
             backupRef = backup.gitBranchName.ifBlank { backup.id },
-            outcome = "$finishedBanner (${ciResult.statusText})"
+            outcome = "$finishedBanner (${readBackCheck.proofSummary})"
         )
+        recordVerifiedUpdate(
+            VerifiedUpdateRecord(
+                id = "ver_${System.currentTimeMillis()}",
+                timestampMs = System.currentTimeMillis(),
+                request = requestPrompt.take(180),
+                targetFile = targetPath,
+                commitOrHash = commitSha,
+                verifiedSymbols = readBackCheck.verifiedSymbols,
+                simpleSummary = simpleSummary
+            )
+        )
+
         val finished = MaintenanceStatus.Finished(
             message = finishedBanner,
-            simpleSummary = "$simpleSummary\n${ciResult.statusText}\nব্যাকআপ: ${backup.gitBranchName.ifBlank { backup.id }}\nআমি নিজে ইনস্টল করিনি—আপনি লিংক থেকে APK ডাউনলোড করে ইনস্টল করলেই নতুন পরিবর্তন চালু হবে।",
-            linkUrl = ciResult.runUrl
+            simpleSummary = "$simpleSummary\nপরিবর্তিত ফাইল: $targetPath\nযাচাইকৃত নতুন কোড: $verifiedListText\n${ciResult.statusText}\nব্যাকআপ: ${backup.gitBranchName.ifBlank { backup.id }}",
+            linkUrl = ciResult.runUrl,
+            targetFile = targetPath,
+            verifiedSymbols = readBackCheck.verifiedSymbols,
+            verificationProof = readBackCheck.proofSummary
         )
         _status.value = finished
         return finished
     }
 
-    private suspend fun performLocalSelfPatch(
-        kindLabel: String,
-        finishedBanner: String,
+    private suspend fun verifyCommittedFeatureInReadBack(
         requestPrompt: String,
-        backup: BackupRecord,
+        preEditFile: RepoFileContent,
+        reReadFile: RepoFileContent,
+        appliedEdits: List<SurgicalEdit>,
         apiKey: String
-    ): MaintenanceStatus {
-        _status.value = MaintenanceStatus.Working("দ্রুত সার্জিক্যাল কোড প্যাচ তৈরি হচ্ছে...")
-        val notes = memoryNotesManager.readNotesBeforeTask(maxChars = 1500)
-        val prompt = """
-            Write ONLY the minimal Kotlin function or small targeted edit hunk needed inside JARVIS Android app.
-            Do NOT rewrite whole files. Keep code concise and valid Kotlin.
-            Output ONLY strict JSON:
-            {"simpleSummary":"1 short sentence","targetFile":"app/src/main/java/com/example/...kt","kotlinPatch":"only the small function or edit hunk"}
+    ): ReadBackVerificationResult {
+        if (reReadFile.content == preEditFile.content || reReadFile.sha == preEditFile.sha) {
+            return ReadBackVerificationResult(
+                verified = false,
+                failureReason = "Read-back check found ${reReadFile.path} was unchanged after saving."
+            )
+        }
 
-            Memory Notes:
-            $notes
+        val syntaxErr = validateKotlinSyntaxStructure(reReadFile.content)
+        if (syntaxErr != null) {
+            return ReadBackVerificationResult(
+                verified = false,
+                failureReason = "Re-read code failed Kotlin structure check: $syntaxErr"
+            )
+        }
 
-            Request:
-            $requestPrompt
-        """.trimIndent()
+        val normalizedReRead = normalizeWhitespaceLines(reReadFile.content)
+        for (edit in appliedEdits) {
+            val expected = edit.replace
+            if (!reReadFile.content.contains(expected) &&
+                !normalizedReRead.contains(normalizeWhitespaceLines(expected))
+            ) {
+                return ReadBackVerificationResult(
+                    verified = false,
+                    failureReason = "Re-read of ${reReadFile.path} does not contain the newly added code hunk."
+                )
+            }
+        }
 
-        val raw = callGeminiSimple(apiKey, prompt, maxOutputTokens = 1200, temperature = 0.2)
-            ?: return MaintenanceStatus.Failed("আপডেট কোড তৈরি করা যায়নি।").also { _status.value = it }
-        val json = extractJsonObject(raw)
-        val simpleSummary = json?.optString("simpleSummary")?.takeIf { it.isNotBlank() }
-            ?: "অনুরোধ অনুযায়ী সংক্ষিপ্ত কোড প্যাচ ও ব্যাকআপ তৈরি হয়েছে।"
-        val targetFile = json?.optString("targetFile")?.takeIf { it.isNotBlank() }
-            ?: "app/src/main/java/com/example/ui/JarvisViewModel.kt"
-        val kotlinPatch = json?.optString("kotlinPatch")?.takeIf { it.isNotBlank() } ?: raw
+        val addedSymbols = extractAddedKotlinSymbols(preEditFile.content, reReadFile.content)
+        val addedExecLines = extractAddedExecutableLines(preEditFile.content, reReadFile.content)
+        if (addedExecLines.isEmpty()) {
+            return ReadBackVerificationResult(
+                verified = false,
+                failureReason = "Read-back found only comments/whitespace or blank lines; no working code was added."
+            )
+        }
+        if (addedExecLines.all { "todo(" in it.lowercase() || "notimplementederror" in it.lowercase() }) {
+            return ReadBackVerificationResult(
+                verified = false,
+                failureReason = "Read-back found only a TODO stub instead of a real implementation."
+            )
+        }
 
-        val patchFile = File(patchesDir, "patch_${timeFormat.format(Date())}.md")
-        patchFile.writeText(
-            "# $kindLabel\n- Target: `$targetFile`\n- Backup: `${backup.id}`\n- Summary: $simpleSummary\n\n```kotlin\n$kotlinPatch\n```\n",
-            Charsets.UTF_8
+        val canCallAiCheck = modelCaller != null || (apiKey.isNotBlank() && isNetworkConnected())
+        if (canCallAiCheck) {
+            val diffSummary = addedExecLines.take(40).joinToString("\n")
+            val verifyPrompt = """
+                Verify strictly whether the requested feature was ACTUALLY added in the re-read Kotlin file below.
+                Do NOT be lenient. Reply ONLY with strict JSON:
+                {"present":true/false,"verifiedSymbols":["symbolOrFunctionName"],"reason":"brief exact finding"}
+
+                Requested feature:
+                $requestPrompt
+
+                Target file: ${reReadFile.path}
+                Newly added executable lines from read-back:
+                ```kotlin
+                $diffSummary
+                ```
+            """.trimIndent()
+            val verifyRaw = invokeModelText(
+                apiKey = apiKey,
+                prompt = verifyPrompt,
+                maxOutputTokens = 260,
+                temperature = 0.0,
+                httpClient = fastCheckClient
+            )
+            val verifyJson = verifyRaw?.let { extractJsonObject(it) }
+            if (verifyJson != null) {
+                val present = verifyJson.optBoolean("present", false)
+                val reason = verifyJson.optString("reason", "").trim()
+                val aiSymbols = mutableListOf<String>()
+                val symArr = verifyJson.optJSONArray("verifiedSymbols")
+                if (symArr != null) {
+                    for (i in 0 until symArr.length()) {
+                        val s = symArr.optString(i, "").trim()
+                        if (s.isNotBlank() && reReadFile.content.contains(s)) {
+                            aiSymbols.add(s)
+                        }
+                    }
+                }
+                if (!present) {
+                    return ReadBackVerificationResult(
+                        verified = false,
+                        failureReason = "Read-back verification rejected the change: ${reason.ifBlank { "requested feature is missing in saved code" }}"
+                    )
+                }
+                val combinedSymbols = (addedSymbols + aiSymbols).distinct()
+                if (combinedSymbols.isEmpty()) {
+                    return ReadBackVerificationResult(
+                        verified = false,
+                        failureReason = "No verified symbol or function from the feature could be confirmed in ${reReadFile.path}."
+                    )
+                }
+                return ReadBackVerificationResult(
+                    verified = true,
+                    verifiedSymbols = combinedSymbols,
+                    proofSummary = "Read-back verified ${combinedSymbols.joinToString(", ")} in ${reReadFile.path}"
+                )
+            }
+        }
+
+        // Deterministic fallback check when offline/no AI verifier response
+        val finalSymbols = if (addedSymbols.isNotEmpty()) {
+            addedSymbols
+        } else {
+            listOf(addedExecLines.first().take(48))
+        }
+        return ReadBackVerificationResult(
+            verified = true,
+            verifiedSymbols = finalSymbols,
+            proofSummary = "Read-back verified ${finalSymbols.joinToString(", ")} in ${reReadFile.path}"
         )
+    }
 
-        memoryNotesManager.appendSelfUpdateLog(
-            kind = kindLabel,
-            summary = "$simpleSummary (Local patch: ${patchFile.name})",
-            backupRef = backup.id,
-            outcome = "$finishedBanner (Awaiting GitHub link or manual APK rebuild/install)"
+    private suspend fun invokeModelText(
+        apiKey: String,
+        prompt: String,
+        maxOutputTokens: Int = 1500,
+        temperature: Double = 0.2,
+        httpClient: OkHttpClient = client
+    ): String? {
+        val custom = modelCaller
+        if (custom != null) {
+            return custom.invoke(prompt, maxOutputTokens, temperature)
+        }
+        if (apiKey.isBlank()) return null
+        return callGeminiSimple(
+            apiKey = apiKey,
+            prompt = prompt,
+            maxOutputTokens = maxOutputTokens,
+            temperature = temperature,
+            httpClient = httpClient
         )
-
-        val finished = MaintenanceStatus.Finished(
-            message = finishedBanner,
-            simpleSummary = "$simpleSummary\nব্যাকআপ সেভ হয়েছে: ${backup.id}\nসংক্ষিপ্ত কোড প্যাচ: ${patchFile.name}\n(GitHub repo লিংক দিলে আমি সরাসরি প্রজেক্টের ঐ ছোট অংশটুকু আপডেট করে টেস্ট বিল্ড করতে পারব।)"
-        )
-        _status.value = finished
-        return finished
     }
 
     private fun callGeminiSimple(
@@ -864,6 +1141,59 @@ class SelfMaintenanceEngine(
         return active
     }
 
+    private fun recordVerifiedUpdate(record: VerifiedUpdateRecord) {
+        val current = _verifiedUpdates.value.toMutableList()
+        current.add(0, record)
+        val trimmed = current.take(25)
+        _verifiedUpdates.value = trimmed
+        val arr = JSONArray()
+        trimmed.forEach { rec ->
+            arr.put(
+                JSONObject()
+                    .put("id", rec.id)
+                    .put("timestampMs", rec.timestampMs)
+                    .put("request", rec.request)
+                    .put("targetFile", rec.targetFile)
+                    .put("commitOrHash", rec.commitOrHash)
+                    .put("verifiedSymbols", JSONArray(rec.verifiedSymbols))
+                    .put("simpleSummary", rec.simpleSummary)
+            )
+        }
+        verifiedUpdatesFile.writeText(arr.toString(2), Charsets.UTF_8)
+    }
+
+    private fun loadVerifiedUpdates(): List<VerifiedUpdateRecord> {
+        if (!verifiedUpdatesFile.isFile) return emptyList()
+        return runCatching {
+            val arr = JSONArray(verifiedUpdatesFile.readText(Charsets.UTF_8))
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val symArr = o.optJSONArray("verifiedSymbols") ?: JSONArray()
+                    val syms = (0 until symArr.length()).mapNotNull { symArr.optString(it, "").takeIf { s -> s.isNotBlank() } }
+                    add(
+                        VerifiedUpdateRecord(
+                            id = o.optString("id"),
+                            timestampMs = o.optLong("timestampMs", 0L),
+                            request = o.optString("request"),
+                            targetFile = o.optString("targetFile"),
+                            commitOrHash = o.optString("commitOrHash"),
+                            verifiedSymbols = syms,
+                            simpleSummary = o.optString("simpleSummary")
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun getLatestVerifiedAdditionsSummary(): String {
+        val latest = _verifiedUpdates.value.firstOrNull()
+            ?: return "কোনো ভেরিফাইড কোড আপডেট এখনো সম্পন্ন হয়নি।"
+        val syms = latest.verifiedSymbols.joinToString(", ").ifBlank { "code edit" }
+        return "সর্বশেষ ভেরিফাইড আপডেট: ${latest.simpleSummary} | ফাইল: ${latest.targetFile} | যোগ হওয়া কোড: $syms"
+    }
+
     private fun loadBackupsList(): List<BackupRecord> {
         val files = backupsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") } ?: return emptyList()
         return files.mapNotNull { f ->
@@ -882,11 +1212,17 @@ class SelfMaintenanceEngine(
 
     companion object {
         private const val PREFS_NAME = "jarvis_self_maintenance_prefs"
+        private const val VERIFIED_UPDATES_FILE = "jarvis_verified_updates.json"
         private const val KEY_LAST_SUGGESTION_MS = "last_suggestion_ms"
         private const val KEY_REJECTED_JSON = "rejected_suggestions_json"
         private const val SUGGESTION_INTERVAL_MS = 12L * 60L * 60L * 1000L // 12 hours
         private const val REJECT_COOLDOWN_MS = 30L * 24L * 60L * 60L * 1000L // 30 days
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        fun sha256Hex(content: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(content.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
 
         fun selectFastestFlashModels(verifiedModelId: String): List<String> {
             val baseFastOrder = listOf(
@@ -928,6 +1264,9 @@ class SelfMaintenanceEngine(
                 if (search.isBlank()) {
                     return Result.failure(IllegalArgumentException("Empty search anchor in edit."))
                 }
+                if (edit.replace == search || edit.replace.trim() == search.trim()) {
+                    return Result.failure(IllegalArgumentException("No-op edit rejected (replace matches existing code)."))
+                }
                 if (search.length > (originalContent.length * 0.65).toInt() && originalContent.length > 500) {
                     return Result.failure(IllegalArgumentException("Edit attempted to rewrite most of the file instead of a small hunk."))
                 }
@@ -937,7 +1276,137 @@ class SelfMaintenanceEngine(
                 }
                 updated = updated.substring(0, idx) + edit.replace + updated.substring(idx + search.length)
             }
+            if (updated == originalContent) {
+                return Result.failure(IllegalArgumentException("File content was unchanged after applying edits."))
+            }
             return Result.success(updated)
+        }
+
+        fun extractAddedExecutableLines(beforeContent: String, afterContent: String): List<String> {
+            val beforeCounts = beforeContent.lines().map { it.trim() }.groupingBy { it }.eachCount()
+            val afterLines = afterContent.lines().map { it.trim() }
+            val seen = mutableMapOf<String, Int>()
+            val added = mutableListOf<String>()
+            var inBlockComment = false
+            for (line in afterLines) {
+                val count = (seen[line] ?: 0) + 1
+                seen[line] = count
+                val isNewLine = count > (beforeCounts[line] ?: 0)
+                if (!isNewLine || line.isBlank()) continue
+                if (inBlockComment) {
+                    if (line.contains("*/")) inBlockComment = false
+                    continue
+                }
+                if (line.startsWith("/*")) {
+                    if (!line.contains("*/")) inBlockComment = true
+                    continue
+                }
+                if (line.startsWith("//") || line.startsWith("*")) continue
+                added.add(line)
+            }
+            return added
+        }
+
+        fun extractAddedKotlinSymbols(beforeContent: String, afterContent: String): List<String> {
+            val declRegex = Regex("""\b(?:fun|val|var|class|object|interface|enum\s+class)\s+([A-Za-z_][A-Za-z0-9_]*)""")
+            val beforeSymbols = declRegex.findAll(beforeContent).map { it.groupValues[1] }.toSet()
+            return declRegex.findAll(afterContent)
+                .map { it.groupValues[1] }
+                .filter { it !in beforeSymbols }
+                .distinct()
+                .toList()
+        }
+
+        fun validateKotlinSyntaxStructure(code: String): String? {
+            if (!code.contains("package com.example") || code.length < 40) {
+                return "Missing package declaration or file too short"
+            }
+            var braceDepth = 0
+            var parenDepth = 0
+            var i = 0
+            val n = code.length
+            var inLineComment = false
+            var inBlockComment = false
+            var inString = false
+            var inTripleString = false
+            var inChar = false
+
+            while (i < n) {
+                val c = code[i]
+                val next = code.getOrNull(i + 1)
+                when {
+                    inLineComment -> {
+                        if (c == '\n') inLineComment = false
+                    }
+                    inBlockComment -> {
+                        if (c == '*' && next == '/') {
+                            inBlockComment = false
+                            i++
+                        }
+                    }
+                    inTripleString -> {
+                        if (c == '"' && next == '"' && code.getOrNull(i + 2) == '"') {
+                            inTripleString = false
+                            i += 2
+                        }
+                    }
+                    inString -> {
+                        if (c == '\\') {
+                            i++
+                        } else if (c == '"') {
+                            inString = false
+                        }
+                    }
+                    inChar -> {
+                        if (c == '\\') {
+                            i++
+                        } else if (c == '\'') {
+                            inChar = false
+                        }
+                    }
+                    else -> {
+                        when {
+                            c == '/' && next == '/' -> {
+                                inLineComment = true
+                                i++
+                            }
+                            c == '/' && next == '*' -> {
+                                inBlockComment = true
+                                i++
+                            }
+                            c == '"' && next == '"' && code.getOrNull(i + 2) == '"' -> {
+                                inTripleString = true
+                                i += 2
+                            }
+                            c == '"' -> inString = true
+                            c == '\'' -> inChar = true
+                            c == '{' -> braceDepth++
+                            c == '}' -> {
+                                braceDepth--
+                                if (braceDepth < 0) return "Unmatched closing brace '}'"
+                            }
+                            c == '(' -> parenDepth++
+                            c == ')' -> {
+                                parenDepth--
+                                if (parenDepth < 0) return "Unmatched closing parenthesis ')'"
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+            if (inBlockComment) return "Unclosed block comment"
+            if (inTripleString || inString || inChar) return "Unclosed string or char literal"
+            if (braceDepth != 0) return "Unbalanced braces (depth=$braceDepth)"
+            if (parenDepth != 0) return "Unbalanced parentheses (depth=$parenDepth)"
+            return null
+        }
+
+        private fun normalizeWhitespaceLines(text: String): String {
+            return text.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString("\n")
         }
     }
 }

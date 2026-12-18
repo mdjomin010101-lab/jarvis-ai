@@ -400,9 +400,9 @@ fun SettingsScreen(
                     Text(text = ttsSummary, style = MaterialTheme.typography.bodySmall)
 
                     SettingSwitchRow(
-                        title = "Gemini Live সরাসরি ভয়েস (ব্যাকগ্রাউন্ডে অন্য অ্যাপ ব্যবহারের সময়ও চলবে; Stop বাটনে থামবে)",
-                        checked = settings.liveVoiceMode,
-                        onCheckedChange = onToggleLiveVoice
+                        title = "Gemini Live সরাসরি অডিও স্ট্রিমিং (সবসময় চালু — Speech-to-Text ছাড়াই দ্রুত উত্তর)",
+                        checked = true,
+                        onCheckedChange = { onToggleLiveVoice(true) }
                     )
 
                     SettingSwitchRow(

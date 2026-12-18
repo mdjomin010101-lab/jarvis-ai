@@ -14,10 +14,15 @@ import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
 import android.util.Base64
+import com.example.data.ai.ChatAttachmentPayload
 import com.example.data.ai.GeminiDirectAiRepository
+import com.example.data.ai.GeminiMediaClient
+import com.example.data.ai.JarvisModelTools
+import com.example.data.ai.JarvisToolExecutor
 import com.example.data.local.AppPreferences
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.SecureKeyStore
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +44,7 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.ConnectException
+import java.net.InetAddress
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -48,6 +54,15 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.log10
+
+data class VoiceLatencyMetrics(
+    val modelUsed: String = "",
+    val connectToSetupMs: Long = 0L,
+    val setupToListeningMs: Long = 0L,
+    val audioToFirstReplyMs: Long = 0L,
+    val chunkDecodeQueueUs: Long = 0L,
+    val outputBufferMs: Long = 0L
+)
 
 sealed interface LiveVoiceState {
     data object Idle : LiveVoiceState
@@ -78,7 +93,9 @@ sealed interface LiveVoiceState {
 class GeminiLiveVoiceManager(
     context: Context,
     private val secureKeyStore: SecureKeyStore,
-    private val preferences: AppPreferences
+    private val preferences: AppPreferences,
+    private val customWsUrlOverride: String? = null,
+    private val apiKeyProviderOverride: (() -> Result<String>)? = null
 ) {
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -86,9 +103,9 @@ class GeminiLiveVoiceManager(
 
     private val wsClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
             .build()
     }
@@ -102,10 +119,13 @@ class GeminiLiveVoiceManager(
     private val _liveAssistantTranscript = MutableStateFlow("")
     val liveAssistantTranscript: StateFlow<String> = _liveAssistantTranscript.asStateFlow()
 
+    private val _latencyMetrics = MutableStateFlow<VoiceLatencyMetrics?>(null)
+    val latencyMetrics: StateFlow<VoiceLatencyMetrics?> = _latencyMetrics.asStateFlow()
+
     private val fallbackLiveModels = listOf(
+        "gemini-2.5-flash-native-audio-latest",
         "gemini-2.5-flash-native-audio-preview-12-2025",
         "gemini-2.5-flash-native-audio-preview-09-2025",
-        "gemini-2.5-flash-native-audio-latest",
         "gemini-live-2.5-flash-preview",
         "gemini-2.0-flash-live-001",
         "gemini-2.0-flash-exp"
@@ -122,6 +142,10 @@ class GeminiLiveVoiceManager(
     private val discardedTurnId = AtomicInteger(-1)
     private val turnFramesWritten = AtomicLong(0L)
     private val turnHeadBase = AtomicLong(0L)
+    private val sessionStartNs = AtomicLong(0L)
+    private val setupCompleteMsRecorded = AtomicLong(0L)
+    private val firstAudioSentNs = AtomicLong(0L)
+    private val replyLatencyRecordedForTurn = AtomicBoolean(false)
 
     @Volatile
     private var activeWebSocket: WebSocket? = null
@@ -179,8 +203,17 @@ class GeminiLiveVoiceManager(
     private val userTurnTranscript = StringBuilder()
     private val assistantTurnTranscript = StringBuilder()
 
+    private val mediaHelperClient by lazy {
+        GeminiMediaClient(
+            outputDir = File(appContext.filesDir, "generated_media"),
+            preferences = preferences,
+            errorMapper = { code, body, model -> "HTTP $code ($model): $body" }
+        )
+    }
+
     private var historyProvider: (suspend () -> List<ChatMessageEntity>)? = null
     private var memoryNotesProvider: (() -> String)? = null
+    private var toolExecutor: JarvisToolExecutor? = null
     private var onTurnCompletedCallback: ((userText: String, assistantText: String) -> Unit)? = null
 
     private val minInputBufSize: Int by lazy {
@@ -197,16 +230,17 @@ class GeminiLiveVoiceManager(
             OUTPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
-        )
-        maxOf(min, OUTPUT_SAMPLE_RATE * 2 / 4) // ~250ms buffer
+        ).coerceAtLeast(OUTPUT_STREAM_SLICE_BYTES)
+        maxOf(min, OUTPUT_STREAM_SLICE_BYTES) // ~40ms low-latency stream buffer (down from 250ms)
     }
 
     fun prewarm() {
-        // Touch lazy hardware sizing & OkHttp client on background thread so start is instant
+        // Touch lazy hardware sizing, OkHttp client & DNS resolution in background so first tap is instant
         scope.launch {
             minInputBufSize
             minOutputBufSize
             wsClient
+            runCatching { InetAddress.getByName("generativelanguage.googleapis.com") }
         }
     }
 
@@ -215,6 +249,24 @@ class GeminiLiveVoiceManager(
     fun isSpeaking(): Boolean = isAssistantSpeaking.get()
 
     fun isLiveAudioReady(): Boolean = shouldStayActive.get() && setupCompleted.get() && activeWebSocket != null
+
+    /**
+     * Pushes an uploaded image or video (keyframes) directly into the active Google Live Chat session
+     * so the Live voice model can visually see and discuss it immediately.
+     */
+    fun sendAttachmentToSession(attachment: ChatAttachmentPayload) {
+        val ws = activeWebSocket ?: return
+        if (!isLiveAudioReady()) return
+        scope.launch {
+            sendMediaContextOverSocket(
+                webSocket = ws,
+                filePath = attachment.filePath,
+                mimeType = attachment.mimeType,
+                kind = attachment.kind,
+                displayName = attachment.displayName
+            )
+        }
+    }
 
     /**
      * Speaks a self-correction outcome out loud during an active Gemini Live voice session
@@ -249,13 +301,15 @@ class GeminiLiveVoiceManager(
     fun startSession(
         historyProvider: suspend () -> List<ChatMessageEntity>,
         memoryNotesProvider: (() -> String)? = null,
+        toolExecutor: JarvisToolExecutor? = null,
         onTurnCompleted: (userText: String, assistantText: String) -> Unit
     ) {
         this.historyProvider = historyProvider
         this.memoryNotesProvider = memoryNotesProvider
+        this.toolExecutor = toolExecutor
         this.onTurnCompletedCallback = onTurnCompleted
 
-        val apiKeyResult = secureKeyStore.getApiKeyResult()
+        val apiKeyResult = apiKeyProviderOverride?.invoke() ?: secureKeyStore.getApiKeyResult()
         if (apiKeyResult.isFailure) {
             _state.value = LiveVoiceState.Error(
                 apiKeyResult.exceptionOrNull()?.message ?: "Settings-এ API Key দিন।"
@@ -281,19 +335,25 @@ class GeminiLiveVoiceManager(
         audioStreamEndSent.set(false)
         discardedTurnId.set(-1)
         currentServerTurnId.set(1)
+        sessionStartNs.set(System.nanoTime())
+        setupCompleteMsRecorded.set(0L)
+        firstAudioSentNs.set(0L)
+        replyLatencyRecordedForTurn.set(false)
         clearCurrentTurnTranscripts()
         synchronized(bufferLock) { preConnectAudioBuffer.clear() }
 
         _state.value = LiveVoiceState.Connecting
 
+        // Start WebSocket TLS handshake in parallel with audio hardware initialization
+        openWebSocketConnection(isReconnect = false)
+
         configureVoiceCommunicationAudio()
         if (!startAudioHardware()) {
             shouldStayActive.set(false)
+            closeWebSocketInternal()
             restoreAudioSettings()
             return
         }
-
-        openWebSocketConnection(isReconnect = false)
     }
 
     /**
@@ -380,7 +440,7 @@ class GeminiLiveVoiceManager(
 
     private fun openWebSocketConnection(isReconnect: Boolean) {
         if (!shouldStayActive.get()) return
-        val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
+        val apiKey = (apiKeyProviderOverride?.invoke() ?: secureKeyStore.getApiKeyResult()).getOrElse { err ->
             failAndStop(err.message ?: "Settings-এ API Key দিন।")
             return
         }
@@ -398,8 +458,8 @@ class GeminiLiveVoiceManager(
 
         closeWebSocketInternal()
 
-        val wsUrl =
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
+        val wsUrl = customWsUrlOverride
+            ?: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
         val request = Request.Builder()
             .url(wsUrl)
             .build()
@@ -467,10 +527,10 @@ class GeminiLiveVoiceManager(
             return
         }
 
-        // 1. setupComplete
+        // 1. setupComplete — flush captured audio IMMEDIATELY before background context seeding
         if (root.has("setupComplete")) {
+            val setupDoneNs = System.nanoTime()
             val wasResumed = !resumptionHandle.isNullOrBlank()
-            setupCompleted.set(true)
             reconnectAttempts = 0
 
             val activeModel = getLiveModelCandidates().getOrElse(modelCandidateIndex) { "" }
@@ -478,17 +538,33 @@ class GeminiLiveVoiceManager(
                 preferences.setVerifiedLiveModelId(activeModel)
             }
 
-            scope.launch {
-                if (!wasResumed) {
+            synchronized(bufferLock) {
+                flushPreConnectAudioLocked(webSocket)
+                setupCompleted.set(true)
+            }
+
+            val setupToListenNs = System.nanoTime()
+            val connectMs = ((setupDoneNs - sessionStartNs.get()).coerceAtLeast(0L)) / 1_000_000L
+            val readyMs = ((setupToListenNs - setupDoneNs).coerceAtLeast(0L)) / 1_000_000L
+            setupCompleteMsRecorded.set(connectMs)
+            _latencyMetrics.value = VoiceLatencyMetrics(
+                modelUsed = activeModel,
+                connectToSetupMs = connectMs,
+                setupToListeningMs = readyMs,
+                outputBufferMs = (minOutputBufSize * 1000L) / (OUTPUT_SAMPLE_RATE * 2L)
+            )
+
+            if (shouldStayActive.get() && !isAssistantSpeaking.get()) {
+                _state.value = LiveVoiceState.Listening(
+                    rmsDb = 0f,
+                    partialUserText = _liveUserTranscript.value,
+                    aecEnabled = aecActive.get()
+                )
+            }
+
+            if (!wasResumed) {
+                scope.launch {
                     seedHistoryIntoSession(webSocket)
-                }
-                flushPreConnectAudio(webSocket)
-                if (shouldStayActive.get() && !isAssistantSpeaking.get()) {
-                    _state.value = LiveVoiceState.Listening(
-                        rmsDb = 0f,
-                        partialUserText = _liveUserTranscript.value,
-                        aecEnabled = aecActive.get()
-                    )
                 }
             }
             return
@@ -512,7 +588,16 @@ class GeminiLiveVoiceManager(
             return
         }
 
-        // 4. serverContent
+        // 4. toolCall — execute registered app tools and return real toolResponse!
+        root.optJSONObject("toolCall")?.let { toolCallObj ->
+            val calls = toolCallObj.optJSONArray("functionCalls")
+            if (calls != null && calls.length() > 0) {
+                executeLiveToolCalls(webSocket, calls)
+            }
+            return
+        }
+
+        // 5. serverContent
         val serverContent = root.optJSONObject("serverContent") ?: return
 
         // Handle user input transcription
@@ -604,6 +689,8 @@ class GeminiLiveVoiceManager(
         // Turn completed
         if (serverContent.optBoolean("turnComplete", false)) {
             val finishedTurnId = currentServerTurnId.getAndIncrement()
+            firstAudioSentNs.set(0L)
+            replyLatencyRecordedForTurn.set(false)
             commitAccumulatedTurnTranscripts()
 
             if (finishedTurnId == discardedTurnId.get() || !isAssistantSpeaking.get()) {
@@ -625,6 +712,7 @@ class GeminiLiveVoiceManager(
 
     private fun onIncomingModelAudioChunk(turnId: Int, dataB64: String) {
         if (turnId == discardedTurnId.get() || !shouldStayActive.get()) return
+        val decodeStartNs = System.nanoTime()
         val pcmBytes = runCatching { Base64.decode(dataB64, Base64.DEFAULT) }.getOrNull() ?: return
         if (pcmBytes.isEmpty()) return
 
@@ -643,15 +731,34 @@ class GeminiLiveVoiceManager(
             )
         }
 
-        turnFramesWritten.addAndGet((pcmBytes.size / 2).toLong())
-        audioQueue.trySend(AudioChunk(turnId, pcmBytes))
+        // Enqueue immediately in small pieces so playback starts on the first arrived bytes
+        var offset = 0
+        while (offset < pcmBytes.size) {
+            val end = minOf(offset + OUTPUT_STREAM_SLICE_BYTES, pcmBytes.size)
+            val slice = if (offset == 0 && end == pcmBytes.size) pcmBytes else pcmBytes.copyOfRange(offset, end)
+            turnFramesWritten.addAndGet((slice.size / 2).toLong())
+            audioQueue.trySend(AudioChunk(turnId, slice))
+            offset = end
+        }
+
+        if (!replyLatencyRecordedForTurn.getAndSet(true)) {
+            val nowNs = System.nanoTime()
+            val sentNs = firstAudioSentNs.get()
+            val replyMs = if (sentNs > 0L) ((nowNs - sentNs).coerceAtLeast(0L)) / 1_000_000L else 0L
+            val decodeQueueUs = ((nowNs - decodeStartNs).coerceAtLeast(0L)) / 1_000L
+            val current = _latencyMetrics.value ?: VoiceLatencyMetrics()
+            _latencyMetrics.value = current.copy(
+                audioToFirstReplyMs = replyMs,
+                chunkDecodeQueueUs = decodeQueueUs
+            )
+        }
     }
 
     private fun waitForSpeakerDrainThenResumeMic(expectedTurnFrames: Long) {
         drainWatcherJob?.cancel()
         drainWatcherJob = scope.launch {
             val headTarget = turnHeadBase.get() + expectedTurnFrames
-            val maxWaitMs = ((expectedTurnFrames * 1000L) / OUTPUT_SAMPLE_RATE) + 900L
+            val maxWaitMs = ((expectedTurnFrames * 1000L) / OUTPUT_SAMPLE_RATE) + 600L
             val startedAt = System.currentTimeMillis()
 
             while (isActive && shouldStayActive.get() && isAssistantSpeaking.get()) {
@@ -660,13 +767,15 @@ class GeminiLiveVoiceManager(
                 if (headNow >= headTarget || elapsed >= maxWaitMs) {
                     break
                 }
-                delay(28L)
+                delay(15L)
             }
 
-            // Room echo tail guard before re-opening microphone
-            delay(260L)
+            // Minimal acoustic echo tail guard before re-opening microphone (hardware AEC handles residual echo)
+            delay(70L)
 
             if (isActive && shouldStayActive.get()) {
+                firstAudioSentNs.set(0L)
+                replyLatencyRecordedForTurn.set(false)
                 isAssistantSpeaking.set(false)
                 audioStreamEndSent.set(false)
                 _liveAssistantTranscript.value = ""
@@ -764,28 +873,76 @@ class GeminiLiveVoiceManager(
         _state.value = LiveVoiceState.Error(GeminiDirectAiRepository.sanitizeKeyFromMessage(banglaMessage))
     }
 
-    private fun buildSetupPayloadJson(
+    private fun executeLiveToolCalls(webSocket: WebSocket, calls: JSONArray) {
+        val executor = toolExecutor
+        scope.launch {
+            val responses = JSONArray()
+            for (i in 0 until calls.length()) {
+                val call = calls.optJSONObject(i) ?: continue
+                val id = call.optString("id", "call_$i")
+                val name = call.optString("name", "").trim()
+                val args = call.optJSONObject("args") ?: JSONObject()
+                if (name.isBlank()) continue
+
+                val resultJson = if (executor == null) {
+                    JSONObject().put("ok", false).put("error", "Tool executor not attached.")
+                } else {
+                    runCatching { executor.invoke(name, args) }
+                        .getOrElse { err ->
+                            JSONObject()
+                                .put("ok", false)
+                                .put("error", err.message ?: "Function execution failed")
+                        }
+                }
+                responses.put(
+                    JSONObject()
+                        .put("id", id)
+                        .put("name", name)
+                        .put("response", JSONObject().put("result", resultJson))
+                )
+            }
+            if (responses.length() > 0 && shouldStayActive.get()) {
+                val payload = JSONObject()
+                    .put("toolResponse", JSONObject().put("functionResponses", responses))
+                    .toString()
+                runCatching { webSocket.send(payload) }
+            }
+        }
+    }
+
+    internal fun buildSetupPayloadJson(
         modelId: String,
         handle: String?,
         minimal: Boolean
     ): String {
+        val generationConfig = JSONObject()
+            .put("responseModalities", JSONArray().put("AUDIO"))
+            .put(
+                "speechConfig",
+                JSONObject().put(
+                    "voiceConfig",
+                    JSONObject().put(
+                        "prebuiltVoiceConfig",
+                        JSONObject().put("voiceName", "Puck")
+                    )
+                )
+            )
+
+        if (!minimal) {
+            val lowerModel = modelId.lowercase()
+            when {
+                lowerModel.startsWith("gemini-3") || lowerModel.startsWith("gemini-4") -> {
+                    generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
+                }
+                lowerModel.startsWith("gemini-2.5") -> {
+                    generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                }
+            }
+        }
+
         val setupObj = JSONObject()
             .put("model", "models/$modelId")
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("responseModalities", JSONArray().put("AUDIO"))
-                    .put(
-                        "speechConfig",
-                        JSONObject().put(
-                            "voiceConfig",
-                            JSONObject().put(
-                                "prebuiltVoiceConfig",
-                                JSONObject().put("voiceName", "Puck")
-                            )
-                        )
-                    )
-            )
+            .put("generationConfig", generationConfig)
             .put(
                 "systemInstruction",
                 JSONObject().put(
@@ -800,8 +957,20 @@ class GeminiLiveVoiceManager(
             )
 
         if (!minimal) {
+            setupObj.put("tools", JarvisModelTools.buildGeminiToolsArray())
             setupObj.put("inputAudioTranscription", JSONObject())
             setupObj.put("outputAudioTranscription", JSONObject())
+            setupObj.put(
+                "realtimeInputConfig",
+                JSONObject().put(
+                    "automaticActivityDetection",
+                    JSONObject()
+                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        .put("prefixPaddingMs", 80)
+                        .put("silenceDurationMs", 150)
+                )
+            )
             setupObj.put(
                 "contextWindowCompression",
                 JSONObject()
@@ -822,16 +991,16 @@ class GeminiLiveVoiceManager(
         val provider = historyProvider ?: return
         val memoryNotes = memoryNotesProvider?.invoke().orEmpty().trim()
         val recent = runCatching { provider.invoke() }.getOrDefault(emptyList())
-            .filter { !it.isSamplePlaceholder && it.text.isNotBlank() }
-            .takeLast(20)
+            .filter { !it.isSamplePlaceholder && (it.text.isNotBlank() || !it.attachmentPath.isNullOrBlank()) }
+            .takeLast(4)
 
         val turns = JSONArray()
         var lastRole: String? = null
         val seedBanner = buildString {
-            append("[Voice Mode Context: Keep guiding and advising the user naturally while they use this or other apps in the background. Remember and follow all owner preferences, instructions, and saved history below.]\n")
+            append("[Voice Mode: 1 ultra-short sentence (<15 words). Call registered tools directly when needed.]\n")
             if (memoryNotes.isNotBlank()) {
-                append("[Persistent Memory Notes & Preferences]\n")
-                append(memoryNotes.take(6500))
+                append("[Memory]\n")
+                append(memoryNotes.take(900))
             }
         }
         turns.put(
@@ -842,69 +1011,120 @@ class GeminiLiveVoiceManager(
         turns.put(
             JSONObject()
                 .put("role", "model")
-                .put("parts", JSONArray().put(JSONObject().put("text", "ঠিক আছে, সব মনে রেখেছি এবং গাইড করছি।")))
+                .put("parts", JSONArray().put(JSONObject().put("text", "ঠিক আছে।")))
         )
         lastRole = "model"
 
         for (msg in recent) {
             val role = if (msg.role == "user") "user" else "model"
-            if (turns.length() == 0 && role != "user") continue
+            val entryText = buildString {
+                if (!msg.attachmentName.isNullOrBlank()) {
+                    append("[Uploaded ${msg.attachmentKind ?: "file"}: ${msg.attachmentName}] ")
+                }
+                append(msg.text.take(280))
+            }
             if (role == lastRole && turns.length() > 0) {
                 val prevParts = turns.getJSONObject(turns.length() - 1).getJSONArray("parts")
                 val prevText = prevParts.getJSONObject(0).getString("text")
-                prevParts.getJSONObject(0).put("text", "$prevText\n${msg.text}")
+                prevParts.getJSONObject(0).put("text", "$prevText\n$entryText")
             } else {
                 turns.put(
                     JSONObject()
                         .put("role", role)
-                        .put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
+                        .put("parts", JSONArray().put(JSONObject().put("text", entryText)))
                 )
                 lastRole = role
             }
         }
 
-        if (turns.length() == 0) return
+        if (turns.length() > 0) {
+            val clientContentPayload = JSONObject()
+                .put(
+                    "clientContent",
+                    JSONObject()
+                        .put("turns", turns)
+                        .put("turnComplete", false)
+                )
+                .toString()
 
-        val clientContentPayload = JSONObject()
+            runCatching { webSocket.send(clientContentPayload) }
+        }
+    }
+
+    private fun sendMediaContextOverSocket(
+        webSocket: WebSocket,
+        filePath: String,
+        mimeType: String,
+        kind: String,
+        displayName: String
+    ) {
+        val file = File(filePath)
+        if (!file.exists()) return
+        val frameList: List<ByteArray> = when {
+            kind.contains("image") || mimeType.startsWith("image/") -> {
+                listOfNotNull(mediaHelperClient.compressImageToJpegBytes(file, maxDim = 1024, quality = 76))
+            }
+            kind.contains("video") || mimeType.startsWith("video/") -> {
+                mediaHelperClient.extractVideoKeyframesAsJpeg(file.absolutePath, maxFrames = 3)
+            }
+            else -> emptyList()
+        }
+        if (frameList.isNotEmpty()) {
+            val chunks = JSONArray()
+            frameList.forEach { jpeg ->
+                chunks.put(
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))
+                )
+            }
+            val mediaPayload = JSONObject()
+                .put("realtimeInput", JSONObject().put("mediaChunks", chunks))
+                .toString()
+            runCatching { webSocket.send(mediaPayload) }
+        }
+        val infoTurn = JSONObject()
             .put(
                 "clientContent",
                 JSONObject()
-                    .put("turns", turns)
+                    .put(
+                        "turns",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("role", "user")
+                                .put(
+                                    "parts",
+                                    JSONArray().put(
+                                        JSONObject().put(
+                                            "text",
+                                            "[System notice: User uploaded $kind named '$displayName' ($mimeType). Preview frames have been shared, and you can also call analyze_uploaded_media, edit_image, or image_to_video on it.]"
+                                        )
+                                    )
+                                )
+                        )
+                    )
                     .put("turnComplete", false)
             )
             .toString()
-
-        runCatching { webSocket.send(clientContentPayload) }
+        runCatching { webSocket.send(infoTurn) }
     }
 
-    private fun flushPreConnectAudio(webSocket: WebSocket) {
-        val buffered = synchronized(bufferLock) {
-            val copy = preConnectAudioBuffer.toList()
-            preConnectAudioBuffer.clear()
-            copy
-        }
+    private fun flushPreConnectAudioLocked(webSocket: WebSocket) {
+        val buffered = preConnectAudioBuffer.toList()
+        preConnectAudioBuffer.clear()
         if (isAssistantSpeaking.get()) return
         for (pcm in buffered) {
             sendPcmChunk(webSocket, pcm)
         }
     }
 
-    private fun sendPcmChunk(webSocket: WebSocket, pcmBytes: ByteArray) {
+    internal fun sendPcmChunk(webSocket: WebSocket, pcmBytes: ByteArray) {
+        if (firstAudioSentNs.get() == 0L) {
+            firstAudioSentNs.compareAndSet(0L, System.nanoTime())
+        }
         val b64 = Base64.encodeToString(pcmBytes, Base64.NO_WRAP)
-        val json = JSONObject()
-            .put(
-                "realtimeInput",
-                JSONObject().put(
-                    "mediaChunks",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("mimeType", "audio/pcm;rate=$INPUT_SAMPLE_RATE")
-                            .put("data", b64)
-                    )
-                )
-            )
-            .toString()
-        webSocket.send(json)
+        val payload = """{"realtimeInput":{"mediaChunks":[{"mimeType":"audio/pcm;rate=$INPUT_SAMPLE_RATE","data":"$b64"}]}}"""
+        webSocket.send(payload)
     }
 
     @SuppressLint("MissingPermission")
@@ -912,9 +1132,9 @@ class GeminiLiveVoiceManager(
         stopAudioHardware()
         audioQueue = Channel(Channel.UNLIMITED)
 
-        // 1. Setup 24kHz PCM16 AudioTrack linked to VOICE_COMMUNICATION for hardware AEC reference
+        // 1. Setup 24kHz PCM16 low-latency AudioTrack linked to VOICE_COMMUNICATION for hardware AEC reference
         val track = runCatching {
-            AudioTrack.Builder()
+            val builder = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -930,7 +1150,10 @@ class GeminiLiveVoiceManager(
                 )
                 .setBufferSizeInBytes(minOutputBufSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+            builder.build()
         }.getOrElse { err ->
             _state.value = LiveVoiceState.Error("অডিও আউটপুট চালু করা যায়নি: ${err.localizedMessage ?: "ত্রুটি"}")
             return false
@@ -1034,11 +1257,11 @@ class GeminiLiveVoiceManager(
                     continue
                 }
 
-                val ws = activeWebSocket
-                if (setupCompleted.get() && ws != null) {
-                    runCatching { sendPcmChunk(ws, pcmSlice) }
-                } else {
-                    synchronized(bufferLock) {
+                synchronized(bufferLock) {
+                    val ws = activeWebSocket
+                    if (setupCompleted.get() && ws != null) {
+                        runCatching { sendPcmChunk(ws, pcmSlice) }
+                    } else {
                         if (preConnectAudioBuffer.size >= MAX_PRECONNECT_FRAMES) {
                             preConnectAudioBuffer.removeFirst()
                         }
@@ -1190,7 +1413,8 @@ class GeminiLiveVoiceManager(
     companion object {
         private const val INPUT_SAMPLE_RATE = 16_000
         private const val OUTPUT_SAMPLE_RATE = 24_000
-        private const val INPUT_FRAME_BYTES = 1_280 // 40 ms @ 16kHz 16-bit mono
-        private const val MAX_PRECONNECT_FRAMES = 35 // ~1.4 seconds pre-connect audio buffer
+        private const val INPUT_FRAME_BYTES = 640 // 20 ms @ 16kHz 16-bit mono for lowest streaming latency
+        private const val OUTPUT_STREAM_SLICE_BYTES = 1920 // 40 ms @ 24kHz 16-bit mono incremental AudioTrack writes
+        private const val MAX_PRECONNECT_FRAMES = 60 // ~1.2 seconds pre-connect audio buffer
     }
 }
