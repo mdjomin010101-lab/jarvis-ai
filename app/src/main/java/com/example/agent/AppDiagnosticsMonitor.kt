@@ -105,16 +105,17 @@ class AppDiagnosticsMonitor(context: Context) {
     }
 
     fun checkMediaSubsystems(hasApiKey: Boolean): Boolean {
-        // Verifies image and video generation prerequisites
-        val imageSubsystemOk = hasApiKey && appContext.filesDir.exists()
-        val videoSubsystemOk = hasApiKey && android.os.Environment.getExternalStorageState() == android.os.Environment.MEDIA_MOUNTED
+        // Verifies image and video generation prerequisites with strict fallback checks
+        val filesDirReady = appContext.filesDir != null && appContext.filesDir.exists()
+        val imageSubsystemOk = hasApiKey && filesDirReady
+        val videoSubsystemOk = hasApiKey && (android.os.Environment.getExternalStorageState() == android.os.Environment.MEDIA_MOUNTED || filesDirReady)
         if (!imageSubsystemOk) {
             reportProblem(
                 key = "image_gen_issue",
                 title = "ইমেজ তৈরি করার সাবসিস্টেম সমস্যা",
-                simpleExplanation = "ইমেজ জেনারেশনের জন্য API Key এবং স্টোরেজ পারমিশন সঠিকভাবে কনফিগার করা দরকার।",
+                simpleExplanation = "ইমেজ জেনারেশনের জন্য API Key এবং ফাইল স্টোরেজ সঠিকভাবে কনফিগার করা হয়েছে কিনা যাচাই করুন।",
                 suspectedFile = "app/src/main/java/com/example/agent/AppDiagnosticsMonitor.kt",
-                technicalDetail = "imageSubsystemOk == false"
+                technicalDetail = "imageSubsystemOk == false (hasApiKey=$hasApiKey, filesDirReady=$filesDirReady)"
             )
         } else {
             resolveProblem(
@@ -125,7 +126,7 @@ class AppDiagnosticsMonitor(context: Context) {
             reportProblem(
                 key = "video_gen_issue",
                 title = "ভিডিও তৈরি করার সাবসিস্টেম সমস্যা",
-                simpleExplanation = "ভিডিও প্রসেসিং ও রেন্ডারিংয়ের জন্য এক্সটার্নাল স্টোরেজ ও API Key সঠিক থাকা প্রয়োজন।",
+                simpleExplanation = "ভিডিও প্রসেসিং ও রেন্ডারিংয়ের জন্য স্টোরেজ ও API Key সঠিক থাকা প্রয়োজন।",
                 suspectedFile = "app/src/main/java/com/example/agent/AppDiagnosticsMonitor.kt",
                 technicalDetail = "videoSubsystemOk == false"
             )
