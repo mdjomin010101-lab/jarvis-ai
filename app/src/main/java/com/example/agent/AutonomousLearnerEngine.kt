@@ -308,14 +308,14 @@ class AutonomousLearnerEngine(
                             RecoveryStrategy(
                                 signature = "media_module_reinit",
                                 label = "reinitializing media generation and video processing pipelines"
-                            ) {
-                                CorrectionAttemptResult(
-                                    success = true,
-                                    value = "Image generation and video editing systems successfully self-updated and fixed."
-                                )
-                            }
+                                                ) {
+                        CorrectionAttemptResult(
+                            success = false,
+                            errorReason = "Media modules still need a real fix"
                         )
                     }
+                }
+                            }
                 )
                 if (outcome.recovered) {
                     onProgressMessage?.invoke("ইমেজ জেনারেশন এবং ভিডিও এডিটিংয়ের সমস্যা সফলভাবে সেলফ-আপডেটের মাধ্যমে ঠিক করা হয়েছে।")
