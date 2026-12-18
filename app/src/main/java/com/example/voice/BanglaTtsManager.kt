@@ -162,8 +162,12 @@ class BanglaTtsManager(context: Context) {
         }
     }
 
-    fun speak(rawText: String, utteranceId: String = "jarvis_${System.currentTimeMillis()}") {
-        if (externalAudioSuppressor?.invoke() == true) {
+    fun speak(
+        rawText: String,
+        utteranceId: String = "jarvis_${System.currentTimeMillis()}",
+        forceOutLoud: Boolean = false
+    ) {
+        if (!forceOutLoud && externalAudioSuppressor?.invoke() == true) {
             stop()
             return
         }

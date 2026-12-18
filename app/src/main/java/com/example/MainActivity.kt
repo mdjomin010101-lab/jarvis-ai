@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,11 +38,14 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -53,6 +57,8 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.agent.LearningPermissionGate
+import com.example.agent.LearningPermissionStep
 import com.example.ui.JarvisViewModel
 import com.example.ui.components.ExternalAppPermissionDialog
 import com.example.ui.components.OnlineSearchPermissionDialog
@@ -84,6 +90,27 @@ class MainActivity : ComponentActivity() {
             val viewModel: JarvisViewModel = viewModel()
             val settings by viewModel.userSettings.collectAsStateWithLifecycle()
 
+            DisposableEffect(settings.darkHudTheme) {
+                if (settings.darkHudTheme) {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+                        navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    )
+                } else {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            Color(0xFF0A1929).toArgb()
+                        ),
+                        navigationBarStyle = SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            Color(0xFF0A1929).toArgb()
+                        )
+                    )
+                }
+                onDispose {}
+            }
+
             JarvisAiTheme(darkTheme = settings.darkHudTheme) {
                 JarvisRootScreen(viewModel = viewModel)
             }
@@ -108,8 +135,12 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
     val liveAssistantTranscript by viewModel.liveAssistantTranscript.collectAsStateWithLifecycle()
     val ttsStatus by viewModel.ttsStatus.collectAsStateWithLifecycle()
     val isGenerating by viewModel.isGenerating.collectAsStateWithLifecycle()
+    val generationStatusText by viewModel.generationStatusText.collectAsStateWithLifecycle()
     val streamingReplyText by viewModel.streamingReplyText.collectAsStateWithLifecycle()
     val assistantError by viewModel.assistantError.collectAsStateWithLifecycle()
+    val pendingAttachment by viewModel.pendingAttachment.collectAsStateWithLifecycle()
+    val mediaActionMode by viewModel.mediaActionMode.collectAsStateWithLifecycle()
+    val backgroundVoiceActive by viewModel.backgroundVoiceActive.collectAsStateWithLifecycle()
 
     val vaultQuery by viewModel.vaultSearchQuery.collectAsStateWithLifecycle()
     val selectedTopic by viewModel.selectedTopic.collectAsStateWithLifecycle()
@@ -129,9 +160,11 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
     val screenSummary by viewModel.screenSummary.collectAsStateWithLifecycle()
     val isCallActive by viewModel.isCallActive.collectAsStateWithLifecycle()
     val studyState by viewModel.studyState.collectAsStateWithLifecycle()
+    val learningPermissionStep by viewModel.learningPermissionStep.collectAsStateWithLifecycle()
     val memoryNotesText by viewModel.memoryNotesText.collectAsStateWithLifecycle()
     val builtProjects by viewModel.builtProjects.collectAsStateWithLifecycle()
     val isBuildingWebProject by viewModel.isBuildingWebProject.collectAsStateWithLifecycle()
+    val streamingGameCode by viewModel.streamingGameCode.collectAsStateWithLifecycle()
     val storageStatus by viewModel.storageStatus.collectAsStateWithLifecycle()
     val disposableFiles by viewModel.disposableFiles.collectAsStateWithLifecycle()
     val pendingDeleteFile by viewModel.pendingDeleteFile.collectAsStateWithLifecycle()
@@ -164,11 +197,13 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
             }
     }
 
-    // If user disabled external-app prompt in settings, launch directly when requested
+    // If user disabled external-app prompt in settings, verify website safety first then launch
     LaunchedEffect(pendingExternalUrl, pendingExternalDesc) {
         val url = pendingExternalUrl
         if (url != null && pendingExternalDesc == null) {
-            viewModel.consumePendingExternalUrl()?.let(::openUrlSafely)
+            viewModel.consumePendingExternalUrl()?.let { target ->
+                viewModel.openExternalWebsiteSafely(target) { safeUrl -> openUrlSafely(safeUrl) }
+            }
         }
     }
 
@@ -185,7 +220,9 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
             url = pendingExternalUrl.orEmpty(),
             description = pendingExternalDesc.orEmpty(),
             onConfirm = {
-                viewModel.consumePendingExternalUrl()?.let(::openUrlSafely)
+                viewModel.consumePendingExternalUrl()?.let { target ->
+                    viewModel.openExternalWebsiteSafely(target) { safeUrl -> openUrlSafely(safeUrl) }
+                }
             },
             onDismiss = { viewModel.dismissExternalUrlPrompt() }
         )
@@ -319,6 +356,44 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
         }
     }
 
+    // Two-step permission dialog before every browser code-learning session
+    if (pendingDeleteFile == null &&
+        pendingProblemFix == null &&
+        pendingSuggestion == null &&
+        pendingUpdateApproval == null &&
+        learningPermissionStep != LearningPermissionStep.NONE
+    ) {
+        val isFirstStep = learningPermissionStep == LearningPermissionStep.AWAITING_FIRST_YES
+        val promptText = if (isFirstStep) {
+            LearningPermissionGate.FIRST_PERMISSION_PROMPT
+        } else {
+            LearningPermissionGate.SECOND_PERMISSION_PROMPT
+        }
+        AlertDialog(
+            onDismissRequest = { viewModel.respondToLearningPermission(approved = false) },
+            title = {
+                Text(if (isFirstStep) "Code Learning Permission (1/2)" else "Confirm Start (2/2)")
+            },
+            text = { Text(promptText) },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.respondToLearningPermission(approved = true) },
+                    modifier = Modifier.testTag("confirm_learning_yes")
+                ) {
+                    Text("Yes")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.respondToLearningPermission(approved = false) },
+                    modifier = Modifier.testTag("decline_learning_no")
+                ) {
+                    Text("No")
+                }
+            }
+        )
+    }
+
     val destinations = remember {
         listOf(
             NavDestinationItem(
@@ -437,19 +512,47 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             liveAssistantTranscript = liveAssistantTranscript,
                             ttsStatus = ttsStatus,
                             isGenerating = isGenerating,
+                            generationStatusText = generationStatusText,
                             streamingReplyText = streamingReplyText,
                             assistantError = assistantError,
                             hasApiKey = hasApiKey,
+                            backgroundVoiceActive = backgroundVoiceActive,
+                            pendingAttachment = pendingAttachment,
+                            mediaActionMode = mediaActionMode,
                             onOpenSettings = { navigateTo(ROUTE_SETTINGS) },
                             onStartOrInterruptVoice = { viewModel.startOrInterruptVoiceSession() },
                             onStopVoice = { viewModel.stopBanglaVoiceInput() },
                             onClearVoiceError = { viewModel.clearVoiceError() },
-                            onSendMessage = { viewModel.sendUserMessage(it) },
+                            onAttachUri = { uri -> viewModel.attachMediaUri(uri) },
+                            onClearAttachment = { viewModel.clearPendingAttachment() },
+                            onSelectMediaMode = { mode -> viewModel.setMediaActionMode(mode) },
+                            onSendMessage = { text, mode -> viewModel.sendUserMessage(text, mode) },
+                            onSaveMedia = { msg -> viewModel.saveMessageMedia(msg) },
+                            onShareMedia = { msg ->
+                                val intent = viewModel.buildShareMediaIntent(msg)
+                                if (intent != null) {
+                                    runCatching { context.startActivity(intent) }
+                                        .onFailure {
+                                            scope.launch { snackbarHostState.showSnackbar("শেয়ার করার অ্যাপ পাওয়া যায়নি।") }
+                                        }
+                                }
+                            },
+                            onOpenMedia = { msg ->
+                                val intent = viewModel.buildOpenMediaIntent(msg)
+                                if (intent != null) {
+                                    runCatching { context.startActivity(intent) }
+                                        .onFailure {
+                                            scope.launch { snackbarHostState.showSnackbar("এই ফাইল খোলার উপযুক্ত অ্যাপ পাওয়া যায়নি।") }
+                                        }
+                                }
+                            },
                             onSpeakMessage = { viewModel.speakMessage(it) },
                             onStopSpeaking = { viewModel.stopSpeaking() },
                             onClearError = { viewModel.clearAssistantError() },
                             onClearHistory = { viewModel.clearChatHistory() },
-                            onOpenLink = { url -> openUrlSafely(url) },
+                            onOpenLink = { url ->
+                                viewModel.openExternalWebsiteSafely(url) { safeUrl -> openUrlSafely(safeUrl) }
+                            },
                             onShowMessage = { msg ->
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
                             }
@@ -465,6 +568,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             memoryNotesText = memoryNotesText,
                             builtProjects = builtProjects,
                             isBuildingWebProject = isBuildingWebProject,
+                            streamingGameCode = streamingGameCode,
                             storageStatus = storageStatus,
                             disposableFiles = disposableFiles,
                             onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
@@ -475,6 +579,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             onStartStudy = { openBrowser -> viewModel.startAutonomousStudy(openBrowser) },
                             onPauseStudy = { viewModel.pauseAutonomousStudy() },
                             onResumeStudy = { viewModel.resumeAutonomousStudy() },
+                            onStopStudy = { viewModel.stopAutonomousStudy() },
                             onBuildWebProject = { prompt -> viewModel.buildWebProject(prompt) },
                             onOpenBuiltUrl = { url -> openUrlSafely(url) },
                             onScanStorage = { viewModel.scanStorageAndPrompt() },

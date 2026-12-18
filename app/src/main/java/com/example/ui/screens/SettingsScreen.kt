@@ -400,13 +400,13 @@ fun SettingsScreen(
                     Text(text = ttsSummary, style = MaterialTheme.typography.bodySmall)
 
                     SettingSwitchRow(
-                        title = "Gemini Live সরাসরি ভয়েস (কথা শুনেই কথায় উত্তর ও ইকো ক্যানসেলেশন)",
+                        title = "Gemini Live সরাসরি ভয়েস (ব্যাকগ্রাউন্ডে অন্য অ্যাপ ব্যবহারের সময়ও চলবে; Stop বাটনে থামবে)",
                         checked = settings.liveVoiceMode,
                         onCheckedChange = onToggleLiveVoice
                     )
 
                     SettingSwitchRow(
-                        title = "চলমান হ্যান্ডস-ফ্রি মাইক (নিজে বন্ধ না করা পর্যন্ত চলবে)",
+                        title = "চলমান হ্যান্ডস-ফ্রি মাইক (নিজে Stop না করা পর্যন্ত ব্যাকগ্রাউন্ডে চলবে)",
                         checked = settings.continuousVoiceMode,
                         onCheckedChange = onToggleContinuousVoice
                     )

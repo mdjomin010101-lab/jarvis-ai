@@ -246,7 +246,7 @@ class BanglaVoiceInputManager(private val context: Context) {
                     return
                 }
 
-                // Recoverable silence/busy errors: auto-restart listening without turning off the mic!
+                // Recoverable silence/busy/transient network errors: keep listening in continuous mode until user stops!
                 val isSilenceOrTransient = error == SpeechRecognizer.ERROR_NO_MATCH ||
                     error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                     error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
@@ -261,16 +261,19 @@ class BanglaVoiceInputManager(private val context: Context) {
                     return
                 }
 
-                if ((error == SpeechRecognizer.ERROR_NETWORK || error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT) &&
-                    continuousMode && consecutiveNetworkErrors < 2
-                ) {
+                val isRecoverableNetworkOrServer = error == SpeechRecognizer.ERROR_NETWORK ||
+                    error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
+                    error == SpeechRecognizer.ERROR_SERVER
+                if (isRecoverableNetworkOrServer && continuousMode) {
                     consecutiveNetworkErrors++
+                    val retryDelay = (450L * consecutiveNetworkErrors.coerceAtMost(5))
+                    recreateRecognizer()
                     mainHandler.removeCallbacks(restartRunnable)
-                    mainHandler.postDelayed(restartRunnable, 450L)
+                    mainHandler.postDelayed(restartRunnable, retryDelay)
                     return
                 }
 
-                // Unrecoverable error: surface clearly in Bangla and stop session
+                // Unrecoverable permission/language error: surface clearly in Bangla and stop session
                 keepSessionAlive = false
                 val message = when (error) {
                     SpeechRecognizer.ERROR_AUDIO ->

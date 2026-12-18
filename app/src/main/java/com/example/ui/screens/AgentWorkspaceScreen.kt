@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -80,6 +81,7 @@ fun AgentWorkspaceScreen(
     memoryNotesText: String,
     builtProjects: List<BuiltWebProject>,
     isBuildingWebProject: Boolean,
+    streamingGameCode: String = "",
     storageStatus: StorageStatus,
     disposableFiles: List<CleanableFileItem>,
     onOpenAccessibilitySettings: () -> Unit,
@@ -90,6 +92,7 @@ fun AgentWorkspaceScreen(
     onStartStudy: (Boolean) -> Unit,
     onPauseStudy: () -> Unit,
     onResumeStudy: () -> Unit,
+    onStopStudy: () -> Unit = {},
     onBuildWebProject: (String) -> Unit,
     onOpenBuiltUrl: (String) -> Unit,
     onScanStorage: () -> Unit,
@@ -267,7 +270,7 @@ fun AgentWorkspaceScreen(
                 }
             }
 
-            // 2. Autonomous Coding Study Card (HTML, CSS, JS)
+            // 2. Autonomous Multi-Language Coding Study Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -282,20 +285,20 @@ fun AgentWorkspaceScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Rounded.Code, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("স্বয়ংক্রিয় কোডিং শেখা (HTML, CSS, JS)", style = MaterialTheme.typography.titleMedium)
+                        Text("স্বয়ংক্রিয় কোডিং শেখা (বহু-ভাষা ও নতুন কোড)", style = MaterialTheme.typography.titleMedium)
                     }
 
                     when (studyState) {
                         AutonomousStudyState.Idle -> {
                             Text(
-                                text = "শুরু করলে জার্ভিস নিজে HTML, CSS ও JavaScript কোর্স ধাপে ধাপে পড়ে নোট করবে এবং ১টি কোর্স শেষ হলেই আপনাকে জানাবে।",
+                                text = "অনুমতি নিয়ে ব্রাউজারে Python, JavaScript, Kotlin, Java, C++, SQL, CSS সহ বিভিন্ন ভাষা ঘুরে ঘুরে প্রতিদিন অল্প করে শুধু নতুন কোড শিখে সেভ করবে (একই কোড বা HTML বারবার নয়)।",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         is AutonomousStudyState.Studying -> {
                             Text(
-                                text = "পড়ছে (${studyState.currentStep}/${studyState.totalSteps}): ${studyState.currentTitle}",
+                                text = "পড়ছে (${studyState.currentStep}/${studyState.totalSteps}): ${studyState.currentTitle} • মোট সংরক্ষিত: ${studyState.totalLearnedCount}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = JarvisCyan
                             )
@@ -307,19 +310,21 @@ fun AgentWorkspaceScreen(
                         is AutonomousStudyState.Paused -> {
                             val why = when (studyState.reason) {
                                 PauseReason.INCOMING_CALL -> "কল আসায় পজ করা আছে (কল শেষ হলে নিজে চলবে)"
-                                PauseReason.USER_TOUCH -> "আপনি ফোন ধরায় থেমেছে — \"resume\" বলুন বা বাটনে চাপ দিন"
+                                PauseReason.USER_TOUCH -> "আপনি ফোন ধরায় থেমেছে — \"go learn code\" বা Resume চাপুন"
                                 PauseReason.MANUAL_PAUSE -> "বিরতি দেওয়া আছে"
+                                PauseReason.LOW_BATTERY -> "ব্যাটারি কম থাকায় পজ করা আছে"
+                                PauseReason.DAILY_QUOTA_REACHED -> "ব্যাটারি ও ডেটা বাঁচাতে আজকের সেশন শেষে বিরতি"
                                 PauseReason.NONE -> "বিরতি"
                             }
                             Text(
-                                text = "$why • পরের ধাপ ${studyState.nextStep}/${studyState.totalSteps}: ${studyState.currentTitle}",
+                                text = "$why • ${studyState.currentTitle} (মোট সংরক্ষিত: ${studyState.totalLearnedCount})",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = JarvisAmber
                             )
                         }
                         is AutonomousStudyState.Completed -> {
                             Text(
-                                text = "${studyState.courseName} কোর্স সম্পূর্ণ শেষ হয়েছে (${studyState.totalSteps}/${studyState.totalSteps})।",
+                                text = "Browser code learning is complete. (মোট সংরক্ষিত: ${studyState.totalSteps})",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = JarvisEmerald
                             )
@@ -347,6 +352,14 @@ fun AgentWorkspaceScreen(
                                     Spacer(modifier = Modifier.size(6.dp))
                                     Text("বিরতি")
                                 }
+                                OutlinedButton(
+                                    onClick = onStopStudy,
+                                    modifier = Modifier.testTag("stop_study_button")
+                                ) {
+                                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("বন্ধ করো")
+                                }
                             }
                             is AutonomousStudyState.Paused -> {
                                 Button(
@@ -357,23 +370,28 @@ fun AgentWorkspaceScreen(
                                 ) {
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.size(6.dp))
-                                    Text("Resume")
+                                    Text("নতুন সেশন")
                                 }
-                                OutlinedButton(onClick = { onStartStudy(true) }) {
-                                    Text("নতুন করে")
+                                OutlinedButton(
+                                    onClick = onStopStudy,
+                                    modifier = Modifier.testTag("stop_study_button")
+                                ) {
+                                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.size(6.dp))
+                                    Text("বন্ধ করো")
                                 }
                             }
                             else -> {
                                 Button(
-                                    onClick = { onStartStudy(false) },
+                                    onClick = { onStartStudy(true) },
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("start_study_button")
                                 ) {
-                                    Text("কোর্স শুরু করো")
+                                    Text("ব্রাউজারসহ কোড শেখা")
                                 }
-                                OutlinedButton(onClick = { onStartStudy(true) }) {
-                                    Text("ব্রাউজারসহ শেখো")
+                                OutlinedButton(onClick = { onStartStudy(false) }) {
+                                    Text("ব্রাউজার ছাড়া")
                                 }
                             }
                         }
@@ -434,11 +452,32 @@ fun AgentWorkspaceScreen(
                             .fillMaxWidth()
                             .testTag("build_web_project_button")
                     ) {
-                        Text(if (isBuildingWebProject) "নোট পড়ে তৈরি হচ্ছে..." else "ওয়েব গেম / সাইট বানান ও লিংক দিন")
+                        Text(if (isBuildingWebProject) "দ্রুত কোড লেখা হচ্ছে..." else "ওয়েব গেম / সাইট বানান ও লিংক দিন")
                     }
 
                     if (isBuildingWebProject) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    if (isBuildingWebProject && streamingGameCode.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            shape = MaterialTheme.shapes.small,
+                            border = BorderStroke(1.dp, JarvisCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .testTag("streaming_game_code_box")
+                        ) {
+                            Text(
+                                text = streamingGameCode,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .padding(10.dp)
+                                    .verticalScroll(rememberScrollState())
+                            )
+                        }
                     }
 
                     builtProjects.forEach { proj ->
@@ -450,7 +489,7 @@ fun AgentWorkspaceScreen(
                             Row(
                                 modifier = Modifier.padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(proj.title, style = MaterialTheme.typography.titleSmall)
@@ -459,6 +498,9 @@ fun AgentWorkspaceScreen(
                                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                                         color = JarvisCyan
                                     )
+                                }
+                                OutlinedButton(onClick = { onOpenBuiltUrl(proj.downloadUrl) }) {
+                                    Text("ডাউনলোড")
                                 }
                                 Button(onClick = { onOpenBuiltUrl(proj.url) }) {
                                     Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))

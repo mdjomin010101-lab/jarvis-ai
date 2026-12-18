@@ -58,4 +58,32 @@ class JarvisRepository(private val dao: JarvisDao) {
     suspend fun deleteNote(id: Long) = dao.deleteNoteById(id)
 
     suspend fun clearNotes() = dao.clearNotes()
+
+    suspend fun findRelevantConversationMessages(
+        query: String,
+        excludeIds: Set<Long>,
+        limit: Int = 8
+    ): List<ChatMessageEntity> {
+        val tokens = query.lowercase()
+            .split(Regex("[\\s,.;:?!()\\[\\]{}\"'/\\\\]+"))
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+            .distinct()
+        if (tokens.isEmpty()) return emptyList()
+
+        return dao.getAllMessagesOnce()
+            .asSequence()
+            .filter { it.id !in excludeIds && !it.isSamplePlaceholder && it.text.isNotBlank() }
+            .map { msg ->
+                val lower = msg.text.lowercase()
+                val score = tokens.count { lower.contains(it) }
+                msg to score
+            }
+            .filter { it.second > 0 }
+            .sortedByDescending { it.second }
+            .take(limit)
+            .map { it.first }
+            .sortedBy { it.timestamp }
+            .toList()
+    }
 }

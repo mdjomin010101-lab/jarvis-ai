@@ -158,12 +158,12 @@ class GitHubSelfSyncClient {
     suspend fun waitForCiBuildVerification(
         config: GitHubRepoConfig,
         token: String,
-        maxWaitMs: Long = 90_000L
+        maxWaitMs: Long = 18_000L
     ): CiBuildVerification = withContext(Dispatchers.IO) {
         val deadline = System.currentTimeMillis() + maxWaitMs
         var lastUrl = "https://github.com/${config.owner}/${config.repo}/actions"
         while (System.currentTimeMillis() < deadline) {
-            delay(6_000L)
+            delay(3_000L)
             val req = Request.Builder()
                 .url("$API_BASE/repos/${config.owner}/${config.repo}/actions/runs?branch=${config.branch}&per_page=1")
                 .header("Authorization", "Bearer $token")

@@ -2,7 +2,10 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -30,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -46,12 +50,14 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,13 +72,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.data.local.ChatMessageEntity
+import com.example.data.local.PendingAttachment
+import com.example.ui.MediaActionMode
+import com.example.ui.components.AttachmentPickerSheet
+import com.example.ui.components.ChatAttachmentPreviewBar
+import com.example.ui.components.ChatMediaAttachmentCard
 import com.example.ui.components.JarvisHudOrb
 import com.example.ui.components.MicRationaleDialog
 import com.example.ui.theme.JarvisCyan
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.jarvisOutlinedTextFieldColors
 import com.example.voice.LiveVoiceState
 import com.example.voice.TtsStatus
 import com.example.voice.VoiceInputState
@@ -86,14 +99,24 @@ fun AssistantScreen(
     liveAssistantTranscript: String,
     ttsStatus: TtsStatus,
     isGenerating: Boolean,
+    generationStatusText: String,
     streamingReplyText: String,
     assistantError: String?,
     hasApiKey: Boolean,
+    backgroundVoiceActive: Boolean,
+    pendingAttachment: PendingAttachment?,
+    mediaActionMode: MediaActionMode,
     onOpenSettings: () -> Unit,
     onStartOrInterruptVoice: () -> Unit,
     onStopVoice: () -> Unit,
     onClearVoiceError: () -> Unit,
-    onSendMessage: (String) -> Unit,
+    onAttachUri: (Uri) -> Unit,
+    onClearAttachment: () -> Unit,
+    onSelectMediaMode: (MediaActionMode) -> Unit,
+    onSendMessage: (String, MediaActionMode?) -> Unit,
+    onSaveMedia: (ChatMessageEntity) -> Unit,
+    onShareMedia: (ChatMessageEntity) -> Unit,
+    onOpenMedia: (ChatMessageEntity) -> Unit,
     onSpeakMessage: (ChatMessageEntity) -> Unit,
     onStopSpeaking: () -> Unit,
     onClearError: () -> Unit,
@@ -106,15 +129,47 @@ fun AssistantScreen(
     val clipboard = LocalClipboardManager.current
     val listState = rememberLazyListState()
 
-    var inputText by remember { mutableStateOf("") }
+    var inputValue by remember { mutableStateOf(TextFieldValue("")) }
     var showMicRationale by remember { mutableStateOf(false) }
     var showClearDialog by remember { mutableStateOf(false) }
+    var showAttachmentSheet by remember { mutableStateOf(false) }
+
+    val visualMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        uri?.let(onAttachUri)
+    }
+
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let(onAttachUri)
+    }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        onStartOrInterruptVoice()
+    }
+
+    fun startVoiceWithNotificationPermIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            onStartOrInterruptVoice()
+        }
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            onStartOrInterruptVoice()
+            startVoiceWithNotificationPermIfNeeded()
         } else {
             onShowMessage("মাইক্রোফোন অনুমতি দেওয়া হয়নি। নিচে বাংলায় টাইপ করে কথা বলতে পারেন।")
         }
@@ -150,7 +205,7 @@ fun AssistantScreen(
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
                 if (hasPermission) {
-                    onStartOrInterruptVoice()
+                    startVoiceWithNotificationPermIfNeeded()
                 } else {
                     showMicRationale = true
                 }
@@ -201,6 +256,36 @@ fun AssistantScreen(
                 OutlinedButton(onClick = { showClearDialog = false }) {
                     Text("বাতিল")
                 }
+            }
+        )
+    }
+
+    if (showAttachmentSheet) {
+        AttachmentPickerSheet(
+            onDismiss = { showAttachmentSheet = false },
+            onPickImage = {
+                visualMediaLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onPickVideo = {
+                visualMediaLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                )
+            },
+            onPickAudio = {
+                documentPickerLauncher.launch(arrayOf("audio/*"))
+            },
+            onPickAnyFile = {
+                documentPickerLauncher.launch(arrayOf("*/*"))
+            },
+            onSelectVideoGenMode = {
+                onClearAttachment()
+                onSelectMediaMode(MediaActionMode.CREATE_VIDEO)
+            },
+            onSelectImageGenMode = {
+                onClearAttachment()
+                onSelectMediaMode(MediaActionMode.CREATE_IMAGE)
             }
         )
     }
@@ -350,6 +435,42 @@ fun AssistantScreen(
                 }
             }
 
+            AnimatedVisibility(visible = backgroundVoiceActive) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Background voice active — keeps guiding in other apps",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = onStopVoice,
+                            modifier = Modifier.testTag("stop_background_voice_button")
+                        ) {
+                            Text("Stop")
+                        }
+                    }
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -373,9 +494,10 @@ fun AssistantScreen(
                 if (messages.isEmpty() &&
                     streamingReplyText.isBlank() &&
                     liveUserTranscript.isBlank() &&
-                    liveAssistantTranscript.isBlank()
+                    liveAssistantTranscript.isBlank() &&
+                    !isGenerating
                 ) {
-                    EmptyAssistantView(onQuickPrompt = onSendMessage)
+                    EmptyAssistantView(onQuickPrompt = { prompt -> onSendMessage(prompt, null) })
                 } else {
                     LazyColumn(
                         state = listState,
@@ -391,6 +513,9 @@ fun AssistantScreen(
                                 onSpeak = { onSpeakMessage(msg) },
                                 onStopSpeak = onStopSpeaking,
                                 onOpenLink = onOpenLink,
+                                onSaveMedia = onSaveMedia,
+                                onShareMedia = onShareMedia,
+                                onOpenMedia = onOpenMedia,
                                 onCopyCode = { code ->
                                     clipboard.setText(AnnotatedString(code))
                                     onShowMessage("কোটলিন কোড কপি হয়েছে।")
@@ -472,7 +597,7 @@ fun AssistantScreen(
                                         strokeWidth = 2.dp
                                     )
                                     Text(
-                                        text = "জার্ভিস Gemini থেকে উত্তর আনছে...",
+                                        text = generationStatusText.ifBlank { "জার্ভিস Gemini থেকে উত্তর আনছে..." },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = JarvisCyan
                                     )
@@ -483,32 +608,89 @@ fun AssistantScreen(
                 }
             }
 
+            ChatAttachmentPreviewBar(
+                pendingAttachment = pendingAttachment,
+                mediaActionMode = mediaActionMode,
+                onClearAttachment = onClearAttachment,
+                onSelectMode = onSelectMediaMode,
+                onQuickRunEdit = { prompt, mode ->
+                    if (!isGenerating) {
+                        onSendMessage(prompt, mode)
+                        inputValue = TextFieldValue("")
+                    }
+                }
+            )
+
+            val canSend = (inputValue.text.isNotBlank() || pendingAttachment != null) && !isGenerating
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 6.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                OutlinedTextField(
-                    value = inputText,
-                    onValueChange = { inputText = it },
-                    placeholder = { Text("বাংলায় প্রশ্ন লিখুন বা মাইকে বলুন...") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(
-                        onSend = {
-                            if (inputText.isNotBlank()) {
-                                onSendMessage(inputText)
-                                inputText = ""
+                Surface(
+                    onClick = { showAttachmentSheet = true },
+                    enabled = !isGenerating,
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.testTag("attach_media_button")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AttachFile,
+                            contentDescription = "ছবি, ভিডিও, অডিও বা ফাইল যুক্ত করুন",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
+                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+                    OutlinedTextField(
+                        value = inputValue,
+                        onValueChange = { updated ->
+                            // Strip pasted rich-text color spans so pasted text never renders black on dark backgrounds
+                            inputValue = updated.copy(annotatedString = AnnotatedString(updated.text))
+                        },
+                        placeholder = {
+                            Text(
+                                text = when {
+                                    pendingAttachment?.kind == "image" -> "ছবি এডিট বা প্রশ্ন লিখুন..."
+                                    pendingAttachment != null -> "এই ফাইল সম্পর্কে প্রশ্ন লিখুন..."
+                                    mediaActionMode == MediaActionMode.CREATE_VIDEO -> "কী ভিডিও বানাতে চান লিখুন..."
+                                    mediaActionMode == MediaActionMode.CREATE_IMAGE -> "কী ছবি আঁকতে চান লিখুন..."
+                                    else -> "বাংলা বা ইংরেজিতে লিখুন..."
+                                },
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        colors = jarvisOutlinedTextFieldColors(),
+                        singleLine = false,
+                        maxLines = 4,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                if (canSend) {
+                                    onSendMessage(inputValue.text, null)
+                                    inputValue = TextFieldValue("")
+                                }
                             }
-                        }
-                    ),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("bangla_prompt_input")
-                )
+                        ),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("bangla_prompt_input")
+                    )
+                }
 
                 Surface(
                     onClick = ::handleOrbOrMicClick,
@@ -521,7 +703,7 @@ fun AssistantScreen(
                     modifier = Modifier.testTag("mic_input_button")
                 ) {
                     Box(
-                        modifier = Modifier.padding(14.dp),
+                        modifier = Modifier.padding(12.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -536,32 +718,40 @@ fun AssistantScreen(
                             } else {
                                 MaterialTheme.colorScheme.onPrimaryContainer
                             },
-                            modifier = Modifier.size(24.dp)
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
 
                 Surface(
                     onClick = {
-                        if (inputText.isNotBlank()) {
-                            onSendMessage(inputText)
-                            inputText = ""
+                        if (canSend) {
+                            onSendMessage(inputValue.text, null)
+                            inputValue = TextFieldValue("")
                         }
                     },
-                    enabled = inputText.isNotBlank() && !isGenerating,
+                    enabled = canSend,
                     shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.primary,
+                    color = if (canSend) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    },
                     modifier = Modifier.testTag("send_prompt_button")
                 ) {
                     Box(
-                        modifier = Modifier.padding(14.dp),
+                        modifier = Modifier.padding(12.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.Send,
                             contentDescription = "বার্তা পাঠান",
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(24.dp)
+                            tint = if (canSend) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(22.dp)
                         )
                     }
                 }
@@ -626,6 +816,9 @@ private fun ChatMessageBubble(
     onSpeak: () -> Unit,
     onStopSpeak: () -> Unit,
     onOpenLink: (String) -> Unit,
+    onSaveMedia: (ChatMessageEntity) -> Unit,
+    onShareMedia: (ChatMessageEntity) -> Unit,
+    onOpenMedia: (ChatMessageEntity) -> Unit,
     onCopyCode: (String) -> Unit
 ) {
     val isUser = message.role == "user"
@@ -686,6 +879,15 @@ private fun ChatMessageBubble(
                             )
                         }
                     }
+                }
+
+                if (!message.attachmentPath.isNullOrBlank()) {
+                    ChatMediaAttachmentCard(
+                        message = message,
+                        onSaveMedia = onSaveMedia,
+                        onShareMedia = onShareMedia,
+                        onOpenMedia = onOpenMedia
+                    )
                 }
 
                 Text(

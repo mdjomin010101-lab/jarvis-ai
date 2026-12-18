@@ -214,6 +214,38 @@ class GeminiLiveVoiceManager(
 
     fun isSpeaking(): Boolean = isAssistantSpeaking.get()
 
+    fun isLiveAudioReady(): Boolean = shouldStayActive.get() && setupCompleted.get() && activeWebSocket != null
+
+    /**
+     * Speaks a self-correction outcome out loud during an active Gemini Live voice session
+     * without conflicting with Android TextToSpeech audio focus.
+     */
+    fun speakSystemNotice(noticeText: String): Boolean {
+        val ws = activeWebSocket ?: return false
+        if (!isLiveAudioReady()) return false
+        val clean = noticeText.trim()
+        if (clean.isBlank()) return false
+
+        val prompt = "Immediately speak this exact outcome out loud to the user briefly in natural speech: $clean"
+        val payload = JSONObject()
+            .put(
+                "clientContent",
+                JSONObject()
+                    .put(
+                        "turns",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("role", "user")
+                                .put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                        )
+                    )
+                    .put("turnComplete", true)
+            )
+            .toString()
+
+        return runCatching { ws.send(payload) }.getOrDefault(false)
+    }
+
     fun startSession(
         historyProvider: suspend () -> List<ChatMessageEntity>,
         memoryNotesProvider: (() -> String)? = null,
@@ -669,13 +701,12 @@ class GeminiLiveVoiceManager(
             return
         }
 
-        // No internet right now -> surface friendly Bangla error instead of infinite loop
+        // Transient disconnect / temporary network loss -> keep retrying cleanly until user stops!
         if (throwable is UnknownHostException || throwable is ConnectException || throwable is NoRouteToHostException) {
-            failAndStop("ইন্টারনেট সংযোগ নেই। Wi-Fi বা মোবাইল ডেটা চালু করে আবার চেষ্টা করুন।")
-            return
+            _state.value = LiveVoiceState.Reconnecting((reconnectAttempts + 1).coerceAtLeast(1))
         }
 
-        // Transient timeout / 10-minute session end / network drop -> seamless reconnect!
+        // Seamless keep-alive reconnect while active
         scheduleSeamlessReconnect(delayMs = calculateReconnectDelayMs())
     }
 
@@ -703,10 +734,7 @@ class GeminiLiveVoiceManager(
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             reconnectAttempts++
-            if (reconnectAttempts > 6) {
-                failAndStop("Gemini Live সেশনের সাথে পুনঃসংযোগ করা যায়নি। ইন্টারনেট দেখে আবার ট্যাপ করুন।")
-                return@launch
-            }
+            _state.value = LiveVoiceState.Reconnecting(reconnectAttempts)
             delay(delayMs)
             if (shouldStayActive.get()) {
                 openWebSocketConnection(isReconnect = true)
@@ -715,11 +743,12 @@ class GeminiLiveVoiceManager(
     }
 
     private fun calculateReconnectDelayMs(): Long {
-        return when (reconnectAttempts) {
-            0 -> 200L
-            1 -> 450L
-            2 -> 900L
-            else -> 1500L
+        return when {
+            reconnectAttempts == 0 -> 250L
+            reconnectAttempts == 1 -> 500L
+            reconnectAttempts == 2 -> 1000L
+            reconnectAttempts <= 5 -> 2000L
+            else -> 4000L
         }
     }
 
@@ -794,33 +823,28 @@ class GeminiLiveVoiceManager(
         val memoryNotes = memoryNotesProvider?.invoke().orEmpty().trim()
         val recent = runCatching { provider.invoke() }.getOrDefault(emptyList())
             .filter { !it.isSamplePlaceholder && it.text.isNotBlank() }
-            .takeLast(10)
-
-        if (recent.isEmpty() && memoryNotes.isBlank()) return
+            .takeLast(20)
 
         val turns = JSONArray()
         var lastRole: String? = null
-        if (memoryNotes.isNotBlank()) {
-            turns.put(
-                JSONObject()
-                    .put("role", "user")
-                    .put(
-                        "parts",
-                        JSONArray().put(
-                            JSONObject().put(
-                                "text",
-                                "[Persistent Memory Notes (jarvis_memory_notes.md)]\n${memoryNotes.take(2500)}"
-                            )
-                        )
-                    )
-            )
-            turns.put(
-                JSONObject()
-                    .put("role", "model")
-                    .put("parts", JSONArray().put(JSONObject().put("text", "ঠিক আছে, নোটগুলো মনে রেখেছি।")))
-            )
-            lastRole = "model"
+        val seedBanner = buildString {
+            append("[Voice Mode Context: Keep guiding and advising the user naturally while they use this or other apps in the background. Remember and follow all owner preferences, instructions, and saved history below.]\n")
+            if (memoryNotes.isNotBlank()) {
+                append("[Persistent Memory Notes & Preferences]\n")
+                append(memoryNotes.take(6500))
+            }
         }
+        turns.put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", JSONArray().put(JSONObject().put("text", seedBanner)))
+        )
+        turns.put(
+            JSONObject()
+                .put("role", "model")
+                .put("parts", JSONArray().put(JSONObject().put("text", "ঠিক আছে, সব মনে রেখেছি এবং গাইড করছি।")))
+        )
+        lastRole = "model"
 
         for (msg in recent) {
             val role = if (msg.role == "user") "user" else "model"
@@ -984,7 +1008,10 @@ class GeminiLiveVoiceManager(
 
             while (shouldStayActive.get()) {
                 val bytesRead = runCatching { recorder.read(buffer, 0, buffer.size) }.getOrDefault(-1)
-                if (bytesRead <= 0) continue
+                if (bytesRead <= 0) {
+                    runCatching { Thread.sleep(30L) }
+                    continue
+                }
 
                 val pcmSlice = buffer.copyOf(bytesRead)
                 val rmsLevel = computeRmsLevel(pcmSlice)

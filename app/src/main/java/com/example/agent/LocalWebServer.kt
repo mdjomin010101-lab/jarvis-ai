@@ -67,7 +67,10 @@ class LocalWebServer(private val rootDir: File) {
                 }
 
                 val parts = requestLine.split(" ")
-                val rawPath = parts.getOrNull(1)?.substringBefore("?") ?: "/"
+                val fullTarget = parts.getOrNull(1) ?: "/"
+                val rawPath = fullTarget.substringBefore("?")
+                val query = fullTarget.substringAfter("?", "")
+                val isDownload = query.contains("download=1")
                 val decoded = URLDecoder.decode(rawPath, "UTF-8").trimStart('/')
                 val relPath = if (decoded.isBlank()) "index.html" else decoded
 
@@ -85,16 +88,26 @@ class LocalWebServer(private val rootDir: File) {
 
                 val mime = guessMime(target.name)
                 val bytes = BufferedInputStream(target.inputStream()).use { it.readBytes() }
-                writeResponse(out, "200 OK", mime, bytes)
+                val downloadName = if (isDownload) "${target.parentFile?.name ?: "game"}.html" else null
+                writeResponse(out, "200 OK", mime, bytes, downloadName)
             }
         }
     }
 
-    private fun writeResponse(out: OutputStream, status: String, contentType: String, body: ByteArray) {
+    private fun writeResponse(
+        out: OutputStream,
+        status: String,
+        contentType: String,
+        body: ByteArray,
+        downloadFileName: String? = null
+    ) {
         val headers = buildString {
             append("HTTP/1.1 ").append(status).append("\r\n")
             append("Content-Type: ").append(contentType).append("\r\n")
             append("Content-Length: ").append(body.size).append("\r\n")
+            if (!downloadFileName.isNullOrBlank()) {
+                append("Content-Disposition: attachment; filename=\"").append(downloadFileName).append("\"\r\n")
+            }
             append("Cache-Control: no-store\r\n")
             append("Connection: close\r\n\r\n")
         }

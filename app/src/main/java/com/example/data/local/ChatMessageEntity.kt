@@ -11,5 +11,9 @@ data class ChatMessageEntity(
     val codeSnippet: String? = null,
     val referencedNoteTitles: String = "",
     val isSamplePlaceholder: Boolean = false,
+    val attachmentPath: String? = null,
+    val attachmentMimeType: String? = null,
+    val attachmentName: String? = null,
+    val attachmentKind: String? = null, // "image", "video", "audio", "file", "generated_image", "generated_video"
     val timestamp: Long = System.currentTimeMillis()
 )

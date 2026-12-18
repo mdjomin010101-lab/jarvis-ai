@@ -150,6 +150,79 @@ class AppDiagnosticsMonitor(context: Context) {
         return _problems.value
     }
 
+    /**
+     * Runs a fast, targeted health check ONLY when explicitly requested by the owner.
+     * Tests only critical subsystems (API key, internet, memory, mic/speech, crash log, accessibility)
+     * and formats a concise 3-4 line result.
+     */
+    fun runFastSystemCheck(
+        hasApiKey: Boolean,
+        isNetworkConnected: Boolean,
+        isAccessibilityConnected: Boolean,
+        hasMicPermission: Boolean,
+        isSpeechAvailable: Boolean,
+        memoryNotesBytes: Long
+    ): FastSystemCheckReport {
+        val startedMs = System.currentTimeMillis()
+        val found = runHealthCheck(
+            hasApiKey = hasApiKey,
+            isAccessibilityConnected = isAccessibilityConnected,
+            memoryNotesBytes = memoryNotesBytes,
+            isWebServerRunning = true
+        ).toMutableList()
+
+        if (!isNetworkConnected) {
+            reportProblem(
+                key = "no_internet",
+                title = "ইন্টারনেট সংযোগ নেই",
+                simpleExplanation = "অনলাইন উত্তর, কোড শেখা ও লাইভ ভয়েসের জন্য Wi-Fi বা মোবাইল ডেটা চালু করুন।",
+                suspectedFile = "app/src/main/java/com/example/ui/JarvisViewModel.kt",
+                technicalDetail = "NetworkCapabilities.NET_CAPABILITY_INTERNET == false"
+            )
+        } else {
+            resolveProblem("no_internet")
+        }
+
+        if (!hasMicPermission) {
+            reportProblem(
+                key = "missing_mic_permission",
+                title = "মাইক্রোফোন অনুমতি নেই",
+                simpleExplanation = "ভয়েস কথা বলার জন্য মাইক্রোফোন অনুমতি চালু করা দরকার।",
+                suspectedFile = "app/src/main/AndroidManifest.xml",
+                technicalDetail = "RECORD_AUDIO != PERMISSION_GRANTED"
+            )
+        } else {
+            resolveProblem("missing_mic_permission")
+        }
+
+        val currentProblems = _problems.value
+        val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+        val statusLines = buildList {
+            add("AI Key: ${if (hasApiKey) "OK" else "Missing"} | Net: ${if (isNetworkConnected) "OK" else "Offline"}")
+            add("Mic: ${if (hasMicPermission && isSpeechAvailable) "OK" else if (!hasMicPermission) "No Perm" else "Live Only"} | Memory: ${if (memoryNotesBytes > 0) "OK" else "Empty"}")
+            add("Control (Accessibility): ${if (isAccessibilityConnected) "ON" else "OFF"} | Time: ${elapsedMs}ms")
+            if (currentProblems.isEmpty()) {
+                add("Result: All core systems normal — no issues found.")
+            } else {
+                add("Issues (${currentProblems.size}): ${currentProblems.take(2).joinToString("; ") { it.title }}")
+            }
+        }
+
+        return FastSystemCheckReport(
+            problems = currentProblems,
+            shortSummaryLines = statusLines,
+            elapsedMs = elapsedMs
+        )
+    }
+
+    data class FastSystemCheckReport(
+        val problems: List<DetectedProblem>,
+        val shortSummaryLines: List<String>,
+        val elapsedMs: Long
+    ) {
+        fun formattedText(): String = shortSummaryLines.joinToString("\n")
+    }
+
     private fun loadPersistedCrashIfAny() {
         if (!crashFile.exists()) return
         runCatching {

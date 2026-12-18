@@ -197,6 +197,64 @@ class JarvisAccessibilityService : AccessibilityService() {
         return performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
+    fun captureScreenDigest(): String {
+        val snap = refreshSnapshot() ?: return ""
+        return snap.packageName + "|" + snap.elements.take(12).joinToString(";") { it.text }
+    }
+
+    fun performScrollForward(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        markAgentAction(1400L)
+        val scrollable = findFirstScrollableNode(root)
+        if (scrollable != null && scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+            return true
+        }
+        val dm = resources.displayMetrics
+        val x = dm.widthPixels * 0.5f
+        val startY = dm.heightPixels * 0.72f
+        val endY = dm.heightPixels * 0.28f
+        val path = Path().apply {
+            moveTo(x, startY)
+            lineTo(x, endY)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
+            .build()
+        mainHandler.post { dispatchGesture(gesture, null, null) }
+        return true
+    }
+
+    fun findFuzzyMatchingLabel(targetQuery: String, requireEditable: Boolean = false): String? {
+        val snap = refreshSnapshot() ?: return null
+        val tokens = targetQuery.lowercase()
+            .split(Regex("[\\s,.;:?!()\\[\\]{}\"'/\\\\]+"))
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+        if (tokens.isEmpty()) return null
+        return snap.elements
+            .asSequence()
+            .filter { !requireEditable || it.isEditable }
+            .map { el ->
+                val lower = el.text.lowercase()
+                val score = tokens.count { lower.contains(it) } + if (el.isClickable) 1 else 0
+                el to score
+            }
+            .filter { it.second >= 2 || (tokens.size == 1 && it.first.text.lowercase().contains(tokens.first())) }
+            .maxByOrNull { it.second }
+            ?.first
+            ?.text
+    }
+
+    private fun findFirstScrollableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isScrollable && node.isVisibleToUser) return node
+        for (i in 0 until node.childCount) {
+            val found = findFirstScrollableNode(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
     private fun findMatchingNode(
         node: AccessibilityNodeInfo?,
         query: String,

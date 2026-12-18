@@ -1,6 +1,14 @@
 package com.example.ui
 
 import android.app.Application
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.agent.AppDiagnosticsMonitor
@@ -10,20 +18,29 @@ import com.example.agent.BackupRecord
 import com.example.agent.BuiltWebProject
 import com.example.agent.CallAndInterruptMonitor
 import com.example.agent.CleanableFileItem
+import com.example.agent.CorrectionAttemptResult
 import com.example.agent.DetectedProblem
 import com.example.agent.FeatureSuggestion
 import com.example.agent.JarvisAccessibilityService
+import com.example.agent.LearningGateDecision
+import com.example.agent.LearningPermissionGate
+import com.example.agent.LearningPermissionStep
 import com.example.agent.MaintenanceStatus
 import com.example.agent.MemoryNotesManager
 import com.example.agent.PendingUpdateRequest
 import com.example.agent.PhoneActionResult
 import com.example.agent.PhoneControlBridge
+import com.example.agent.RecoveryStrategy
+import com.example.agent.SelfCorrectionEngine
 import com.example.agent.SelfMaintenanceEngine
 import com.example.agent.StorageCleanupManager
 import com.example.agent.StorageStatus
+import com.example.agent.WebBuildEvent
 import com.example.agent.WebProjectBuilder
+import com.example.agent.WebsiteSafetyChecker
 import com.example.data.ai.AiRepository
 import com.example.data.ai.AiStreamEvent
+import com.example.data.ai.ChatAttachmentPayload
 import com.example.data.ai.GeminiDirectAiRepository
 import com.example.data.local.AppPreferences
 import com.example.data.local.ChatMessageEntity
@@ -32,6 +49,8 @@ import com.example.data.local.GitHubRepoConfig
 import com.example.data.local.JarvisDatabase
 import com.example.data.local.JarvisRepository
 import com.example.data.local.KnowledgeNoteEntity
+import com.example.data.local.MediaAttachmentHelper
+import com.example.data.local.PendingAttachment
 import com.example.data.local.SecureKeyStore
 import com.example.data.local.UserSettings
 import com.example.data.remote.DocSearchResult
@@ -39,10 +58,12 @@ import com.example.data.remote.DocSearchService
 import com.example.voice.BanglaTtsManager
 import com.example.voice.BanglaVoiceInputManager
 import com.example.voice.GeminiLiveVoiceManager
+import com.example.voice.JarvisVoiceForegroundService
 import com.example.voice.LiveVoiceState
 import com.example.voice.TtsStatus
 import com.example.voice.VoiceInputState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -54,6 +75,17 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+
+enum class MediaActionMode {
+    AUTO,
+    ASK_ABOUT_MEDIA,
+    EDIT_IMAGE,
+    CREATE_VIDEO,
+    CREATE_IMAGE
+}
 
 sealed interface ApiKeyVerificationState {
     data object Idle : ApiKeyVerificationState
@@ -67,14 +99,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val repository = JarvisRepository(JarvisDatabase.getInstance(application).jarvisDao())
     private val preferences = AppPreferences(application)
     private val secureKeyStore = SecureKeyStore(application)
-    private val docSearchService = DocSearchService()
-    private val aiRepository: AiRepository = GeminiDirectAiRepository(secureKeyStore, preferences)
+    val websiteSafetyChecker = WebsiteSafetyChecker(application, secureKeyStore, preferences)
+    private val docSearchService = DocSearchService(websiteSafetyChecker)
+    private val mediaAttachmentHelper = MediaAttachmentHelper(application)
+    private val aiRepository: AiRepository = GeminiDirectAiRepository(
+        secureKeyStore = secureKeyStore,
+        preferences = preferences,
+        outputMediaDir = File(application.filesDir, "generated_media")
+    )
 
     // Autonomous Agent, Memory, Diagnostics & Self-Maintenance Managers
     val memoryNotesManager = MemoryNotesManager(application)
     val gitHubStore = GitHubCredentialStore(application)
     val diagnosticsMonitor = AppDiagnosticsMonitor(application)
-    val phoneControlBridge = PhoneControlBridge(application)
+    val phoneControlBridge = PhoneControlBridge(application, websiteSafetyChecker)
     val storageCleanupManager = StorageCleanupManager(application)
     val webProjectBuilder = WebProjectBuilder(application, secureKeyStore, preferences, memoryNotesManager)
     val selfMaintenance = SelfMaintenanceEngine(
@@ -85,12 +123,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         memoryNotesManager = memoryNotesManager,
         diagnosticsMonitor = diagnosticsMonitor
     )
+    val selfCorrectionEngine = SelfCorrectionEngine(application, secureKeyStore, preferences)
     val autonomousLearner = AutonomousLearnerEngine(
         context = application,
         repository = repository,
         docSearchService = docSearchService,
         memoryNotesManager = memoryNotesManager,
-        phoneControlBridge = phoneControlBridge
+        phoneControlBridge = phoneControlBridge,
+        selfCorrectionEngine = selfCorrectionEngine,
+        websiteSafetyChecker = websiteSafetyChecker
     )
 
     val voiceInputManager = BanglaVoiceInputManager(application)
@@ -108,6 +149,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     // Agent Workspace & Maintenance States
     val isAccessibilityConnected: StateFlow<Boolean> = JarvisAccessibilityService.isConnected
     val studyState: StateFlow<AutonomousStudyState> = autonomousLearner.state
+    private val learningPermissionGate = LearningPermissionGate()
+    private var pendingStudyPreferredTopic: String? = null
+    private val _learningPermissionStep = MutableStateFlow(LearningPermissionStep.NONE)
+    val learningPermissionStep: StateFlow<LearningPermissionStep> = _learningPermissionStep.asStateFlow()
     val memoryNotesText: StateFlow<String> = memoryNotesManager.notesText
     val builtProjects: StateFlow<List<BuiltWebProject>> = webProjectBuilder.projects
     val maintenanceStatus: StateFlow<MaintenanceStatus> = selfMaintenance.status
@@ -123,6 +168,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _isBuildingWebProject = MutableStateFlow(false)
     val isBuildingWebProject: StateFlow<Boolean> = _isBuildingWebProject.asStateFlow()
+
+    private val _streamingGameCode = MutableStateFlow("")
+    val streamingGameCode: StateFlow<String> = _streamingGameCode.asStateFlow()
 
     private val _storageStatus = MutableStateFlow(storageCleanupManager.getStorageStatus())
     val storageStatus: StateFlow<StorageStatus> = _storageStatus.asStateFlow()
@@ -165,11 +213,23 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val _isGenerating = MutableStateFlow(false)
     val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
 
+    private val _generationStatusText = MutableStateFlow("")
+    val generationStatusText: StateFlow<String> = _generationStatusText.asStateFlow()
+
     private val _streamingReplyText = MutableStateFlow("")
     val streamingReplyText: StateFlow<String> = _streamingReplyText.asStateFlow()
 
     private val _assistantError = MutableStateFlow<String?>(null)
     val assistantError: StateFlow<String?> = _assistantError.asStateFlow()
+
+    private val _pendingAttachment = MutableStateFlow<PendingAttachment?>(null)
+    val pendingAttachment: StateFlow<PendingAttachment?> = _pendingAttachment.asStateFlow()
+
+    private val _mediaActionMode = MutableStateFlow(MediaActionMode.AUTO)
+    val mediaActionMode: StateFlow<MediaActionMode> = _mediaActionMode.asStateFlow()
+
+    private val _backgroundVoiceActive = MutableStateFlow(false)
+    val backgroundVoiceActive: StateFlow<Boolean> = _backgroundVoiceActive.asStateFlow()
 
     private val _apiKeyVerification = MutableStateFlow<ApiKeyVerificationState>(ApiKeyVerificationState.Idle)
     val apiKeyVerification: StateFlow<ApiKeyVerificationState> = _apiKeyVerification.asStateFlow()
@@ -239,13 +299,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         callMonitor.start()
         diagnosticsMonitor.installUncaughtExceptionMonitor()
 
-        // Monitor autonomous study progress & completion
+        // Monitor autonomous study progress, completion & self-correction voice outcomes
         autonomousLearner.setListeners(
             onProgress = { msg ->
                 postAssistantSystemNote(msg, speak = false)
             },
             onCompleted = { msg ->
                 postAssistantSystemNote(msg, speak = canUseLocalTts())
+            },
+            onVoiceAnnouncement = { spokenMsg ->
+                speakOutLoudAlways(spokenMsg)
             }
         )
 
@@ -256,7 +319,42 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        // First-launch-only greeting + crash recovery prompt + low-storage check + periodic online suggestion check
+        // Notification Stop button listener for Background Voice Foreground Service
+        viewModelScope.launch {
+            JarvisVoiceForegroundService.stopRequested.collect {
+                stopBanglaVoiceInput()
+            }
+        }
+
+        // Keep Android Foreground Service & visible Stop notification synchronized with active voice
+        viewModelScope.launch {
+            combine(liveVoiceState, voiceInputState, ttsStatus) { live, classic, tts ->
+                val liveActive = liveVoiceManager.isActive() ||
+                    (live !is LiveVoiceState.Idle && live !is LiveVoiceState.Error)
+                val classicActive = classic !is VoiceInputState.Idle && classic !is VoiceInputState.Error
+                val active = liveActive || classicActive
+                val statusLabel = when {
+                    live is LiveVoiceState.Speaking -> "Speaking & guiding in background — tap Stop to turn off"
+                    live is LiveVoiceState.Reconnecting -> "Reconnecting live voice (${live.attempt}) — tap Stop to turn off"
+                    live is LiveVoiceState.Connecting -> "Connecting live voice — tap Stop to turn off"
+                    live is LiveVoiceState.Listening -> "Listening in background — tap Stop to turn off"
+                    tts is TtsStatus.Speaking && classicActive -> "Speaking & guiding in background — tap Stop to turn off"
+                    classic is VoiceInputState.Listening || classic is VoiceInputState.PausedForReply ->
+                        "Listening in background — tap Stop to turn off"
+                    else -> JarvisVoiceForegroundService.DEFAULT_STATUS_TEXT
+                }
+                active to statusLabel
+            }.collect { (active, statusLabel) ->
+                _backgroundVoiceActive.value = active
+                if (active) {
+                    JarvisVoiceForegroundService.startOrUpdate(getApplication(), statusLabel)
+                } else {
+                    JarvisVoiceForegroundService.stopService(getApplication())
+                }
+            }
+        }
+
+        // First-launch-only greeting (never runs automatic system checks on startup!)
         viewModelScope.launch {
             if (!preferences.settings.value.hasShownWelcome) {
                 val existing = repository.getAllMessagesOnce()
@@ -269,29 +367,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 preferences.markWelcomeShown()
-            }
-
-            // Surface any real crash detected on previous run without fixing silently (Rule 9)
-            diagnosticsMonitor.problems.value.firstOrNull()?.let { prevCrash ->
-                selfMaintenance.queueProblemForPermission(prevCrash)
-                postAssistantSystemNote(
-                    "অ্যাপে একটি সমস্যা ধরা পড়েছে: ${prevCrash.simpleExplanation}\nআমি আপনার অনুমতি ছাড়া কিছু পরিবর্তন করব না। আমি কি সমস্যাটি ঠিক করার চেষ্টা করব? \"yes\" বা \"no\" বলুন।",
-                    speak = false
-                )
-            }
-
-            checkStorageAndPromptIfLow(announceOnlyIfLow = true)
-
-            // Periodic online feature check (Rule 8) — never adds anything without owner "yes"
-            if (hasApiKey.value && !isCallActive.value) {
-                delay(3500L)
-                val sug = selfMaintenance.checkOnlineFeatureSuggestion(force = false)
-                if (sug != null) {
-                    postAssistantSystemNote(
-                        "একটি নতুন ফিচারের আইডিয়া পেয়েছি — **${sug.title}**: ${sug.simpleDescription}\n\nShould I add this? (\"yes\" / \"no\")",
-                        speak = false
-                    )
-                }
             }
         }
     }
@@ -376,6 +451,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         } else {
             liveVoiceManager.stopSession()
+            _backgroundVoiceActive.value = true
+            JarvisVoiceForegroundService.startOrUpdate(
+                getApplication(),
+                "Listening in background — tap Stop to turn off"
+            )
             voiceInputManager.startSession(
                 continuous = userSettings.value.continuousVoiceMode
             ) { recognizedText ->
@@ -385,8 +465,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopBanglaVoiceInput() {
+        _backgroundVoiceActive.value = false
         liveVoiceManager.stopSession()
         voiceInputManager.stopSession()
+        ttsManager.stop()
+        JarvisVoiceForegroundService.stopService(getApplication())
     }
 
     fun clearVoiceError() {
@@ -394,17 +477,84 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         liveVoiceManager.clearError()
     }
 
-    fun sendUserMessage(rawText: String) {
-        val text = rawText.trim()
-        if (text.isBlank()) return
+    fun attachMediaUri(uri: Uri) {
+        viewModelScope.launch {
+            mediaAttachmentHelper.importUri(uri)
+                .onSuccess { attachment ->
+                    _pendingAttachment.value = attachment
+                    _mediaActionMode.value = MediaActionMode.AUTO
+                    _assistantError.value = null
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "ফাইলটি যুক্ত করা যায়নি।"
+                }
+        }
+    }
 
-        // Rule 10 (Permission Rule — above all rules): Handle pending YES/NO approvals first!
-        if (handlePendingOwnerApproval(text, saveUserTurn = true)) {
+    fun clearPendingAttachment() {
+        _pendingAttachment.value = null
+        _mediaActionMode.value = MediaActionMode.AUTO
+    }
+
+    fun setMediaActionMode(mode: MediaActionMode) {
+        _mediaActionMode.value = mode
+    }
+
+    fun saveMessageMedia(message: ChatMessageEntity) {
+        val path = message.attachmentPath ?: return
+        val mime = message.attachmentMimeType ?: "application/octet-stream"
+        val name = message.attachmentName ?: "jarvis_media_${message.id}"
+        viewModelScope.launch {
+            mediaAttachmentHelper.saveToDeviceGallery(path, mime, name)
+                .onSuccess { msg -> _snackbarMessage.value = msg }
+                .onFailure { err -> _snackbarMessage.value = err.message ?: "ফাইল সেভ করা যায়নি।" }
+        }
+    }
+
+    fun buildShareMediaIntent(message: ChatMessageEntity): Intent? {
+        val path = message.attachmentPath ?: return null
+        val mime = message.attachmentMimeType ?: "*/*"
+        val title = message.attachmentName ?: "JARVIS Media"
+        return mediaAttachmentHelper.buildShareIntent(path, mime, title)
+    }
+
+    fun buildOpenMediaIntent(message: ChatMessageEntity): Intent? {
+        val path = message.attachmentPath ?: return null
+        val mime = message.attachmentMimeType ?: "*/*"
+        return mediaAttachmentHelper.buildOpenFileIntent(path, mime)
+    }
+
+    fun sendUserMessage(rawText: String, overrideMode: MediaActionMode? = null) {
+        val attachment = _pendingAttachment.value
+        val text = rawText.trim()
+        if (text.isBlank() && attachment == null) return
+
+        val selectedMode = overrideMode ?: _mediaActionMode.value
+        val lower = text.lowercase()
+
+        // Rule 10 (Permission Rule — above all rules): Handle pending YES/NO approvals first when no attachment
+        if (attachment == null && selectedMode == MediaActionMode.AUTO &&
+            handlePendingOwnerApproval(text, saveUserTurn = true)
+        ) {
             return
         }
 
-        // Handle direct autonomous & self-maintenance commands
-        if (handleAutonomousOwnerCommand(text)) {
+        // Determine if user is asking for media editing / video / image generation
+        val isVideoRequest = selectedMode == MediaActionMode.CREATE_VIDEO ||
+            (selectedMode == MediaActionMode.AUTO && isVideoCreationIntent(lower, hasImage = attachment?.kind == "image"))
+        val isImageEditRequest = !isVideoRequest && (
+            selectedMode == MediaActionMode.EDIT_IMAGE ||
+                (selectedMode == MediaActionMode.AUTO && attachment?.kind == "image" && isImageEditIntent(lower))
+            )
+        val isImageCreateRequest = !isVideoRequest && !isImageEditRequest && (
+            selectedMode == MediaActionMode.CREATE_IMAGE ||
+                (selectedMode == MediaActionMode.AUTO && attachment == null && isImageCreationIntent(lower))
+            )
+
+        // Handle direct autonomous & self-maintenance commands only when not attaching/editing media
+        if (attachment == null && !isVideoRequest && !isImageEditRequest && !isImageCreateRequest &&
+            selectedMode == MediaActionMode.AUTO && handleAutonomousOwnerCommand(text)
+        ) {
             return
         }
 
@@ -413,6 +563,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             voiceInputManager.stopSession()
             return
         }
+
+        // Consume pending attachment & mode before async launch
+        _pendingAttachment.value = null
+        _mediaActionMode.value = MediaActionMode.AUTO
 
         // Interrupt any prior generation/TTS cleanly
         activeGenerationJob?.cancel()
@@ -423,6 +577,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         _assistantError.value = null
         _streamingReplyText.value = ""
+        _generationStatusText.value = ""
 
         activeGenerationJob = viewModelScope.launch {
             _isGenerating.value = true
@@ -432,19 +587,160 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             var ttsStarted = false
 
             try {
-                // Save owner's instruction/message & read jarvis_memory_notes.md before every task
-                memoryNotesManager.appendOwnerInstruction(text)
-                val memoryContext = memoryNotesManager.readNotesBeforeTask(maxChars = 4000)
+                val displayUserText = text.ifBlank {
+                    when {
+                        isVideoRequest -> "এই ছবি থেকে একটি ভিডিও তৈরি করো"
+                        isImageEditRequest -> "ছবিটি পরিষ্কার ও উন্নত করে এডিট করো"
+                        attachment != null -> "${attachment.displayName} ফাইলটি বিশ্লেষণ করো"
+                        else -> ""
+                    }
+                }
+
+                // Save owner's instruction/preference & build lossless memory context before every task
+                memoryNotesManager.appendOwnerInstruction(displayUserText)
+                val memoryContext = memoryNotesManager.buildMemoryPromptContext(
+                    query = displayUserText,
+                    maxLogChars = 6000
+                )
 
                 val historyBefore = repository.getAllMessagesOnce()
-                val relevantNotes = repository.findRelevantNotes(text)
+                val relevantNotes = repository.findRelevantNotes(displayUserText)
                 val userMsgId = repository.saveMessage(
                     ChatMessageEntity(
                         role = "user",
-                        text = text
+                        text = displayUserText,
+                        attachmentPath = attachment?.filePath,
+                        attachmentMimeType = attachment?.mimeType,
+                        attachmentName = attachment?.displayName,
+                        attachmentKind = attachment?.kind
                     )
                 )
 
+                // Branch 1: Gemini Image Editing or Generation
+                if (isImageEditRequest || isImageCreateRequest) {
+                    val sourceImg = attachment?.takeIf { it.kind == "image" }
+                    val fallbackHistoryImg = if (sourceImg == null && isImageEditRequest) {
+                        findLatestImageMessage(historyBefore)
+                    } else {
+                        null
+                    }
+                    val srcPath = sourceImg?.filePath ?: fallbackHistoryImg?.attachmentPath
+                    val srcMime = sourceImg?.mimeType ?: fallbackHistoryImg?.attachmentMimeType
+
+                    _generationStatusText.value = if (srcPath != null) {
+                        "জার্ভিস Gemini দিয়ে ছবিটি এডিট ও উন্নত করছে..."
+                    } else {
+                        "জার্ভিস Gemini দিয়ে ছবি তৈরি করছে..."
+                    }
+
+                    val editRes = aiRepository.editOrGenerateImage(
+                        prompt = text,
+                        sourceImagePath = srcPath,
+                        sourceMimeType = srcMime
+                    )
+                    editRes.onSuccess { media ->
+                        val savedId = repository.saveMessage(
+                            ChatMessageEntity(
+                                role = "assistant",
+                                text = media.captionText,
+                                attachmentPath = media.filePath,
+                                attachmentMimeType = media.mimeType,
+                                attachmentName = media.displayName,
+                                attachmentKind = "generated_image"
+                            )
+                        )
+                        if (shouldSpeak && !isLiveChatActive()) {
+                            ttsManager.speak(media.captionText, utteranceId = "msg_$savedId")
+                        }
+                    }.onFailure { err ->
+                        _assistantError.value = err.message ?: "ছবি এডিট বা তৈরি করা যায়নি।"
+                    }
+                    return@launch
+                }
+
+                // Branch 2: Gemini Video Generation (Text-to-Video or Image-to-Video)
+                if (isVideoRequest) {
+                    val sourceImg = attachment?.takeIf { it.kind == "image" }
+                    val fallbackHistoryImg = if (sourceImg == null) {
+                        findLatestImageMessage(historyBefore)
+                    } else {
+                        null
+                    }
+                    val srcPath = sourceImg?.filePath ?: fallbackHistoryImg?.attachmentPath
+                    val srcMime = sourceImg?.mimeType ?: fallbackHistoryImg?.attachmentMimeType
+
+                    _generationStatusText.value = "জার্ভিস Gemini Veo দিয়ে ভিডিও তৈরি শুরু করছে..."
+                    val videoRes = aiRepository.generateVideo(
+                        prompt = text,
+                        sourceImagePath = srcPath,
+                        sourceMimeType = srcMime,
+                        onProgress = { progress ->
+                            _generationStatusText.value = progress
+                        }
+                    )
+                    videoRes.onSuccess { media ->
+                        val savedId = repository.saveMessage(
+                            ChatMessageEntity(
+                                role = "assistant",
+                                text = media.captionText,
+                                attachmentPath = media.filePath,
+                                attachmentMimeType = media.mimeType,
+                                attachmentName = media.displayName,
+                                attachmentKind = "generated_video"
+                            )
+                        )
+                        if (shouldSpeak && !isLiveChatActive()) {
+                            ttsManager.speak(media.captionText, utteranceId = "msg_$savedId")
+                        }
+                    }.onFailure { err ->
+                        _assistantError.value = err.message ?: "ভিডিও তৈরি করা যায়নি।"
+                    }
+                    return@launch
+                }
+
+                // Branch 3: Check if user asked a follow-up edit/question about a just-sent image without re-attaching
+                val effectiveAttachment = if (attachment != null) {
+                    ChatAttachmentPayload(
+                        filePath = attachment.filePath,
+                        mimeType = attachment.mimeType,
+                        displayName = attachment.displayName,
+                        kind = attachment.kind
+                    )
+                } else if (selectedMode == MediaActionMode.AUTO && isFollowUpImageEdit(lower)) {
+                    val recentImg = findLatestImageMessage(historyBefore)
+                    if (recentImg?.attachmentPath != null) {
+                        _generationStatusText.value = "জার্ভিস আগের ছবিটি এডিট করছে..."
+                        val editRes = aiRepository.editOrGenerateImage(
+                            prompt = text,
+                            sourceImagePath = recentImg.attachmentPath,
+                            sourceMimeType = recentImg.attachmentMimeType
+                        )
+                        editRes.onSuccess { media ->
+                            val savedId = repository.saveMessage(
+                                ChatMessageEntity(
+                                    role = "assistant",
+                                    text = media.captionText,
+                                    attachmentPath = media.filePath,
+                                    attachmentMimeType = media.mimeType,
+                                    attachmentName = media.displayName,
+                                    attachmentKind = "generated_image"
+                                )
+                            )
+                            if (shouldSpeak && !isLiveChatActive()) {
+                                ttsManager.speak(media.captionText, utteranceId = "msg_$savedId")
+                            }
+                        }.onFailure { err ->
+                            _assistantError.value = err.message ?: "ছবি এডিট করা যায়নি।"
+                        }
+                        return@launch
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+
+                // Branch 4: Standard & Multimodal Gemini Streaming Chat (Text + Image/Video/Audio/Files)
                 if (shouldSpeak) {
                     ttsManager.beginStreamedReply()
                     ttsStarted = true
@@ -452,13 +748,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                 var completed = false
                 aiRepository.streamBanglaReply(
-                    userQuery = text,
+                    userQuery = displayUserText,
                     history = historyBefore,
                     matchedNotes = relevantNotes,
-                    memoryNotesContext = memoryContext
+                    memoryNotesContext = memoryContext,
+                    attachment = effectiveAttachment
                 ).collect { event ->
                     when (event) {
+                        is AiStreamEvent.StatusUpdate -> {
+                            _generationStatusText.value = event.message
+                        }
+
                         is AiStreamEvent.TextDelta -> {
+                            _generationStatusText.value = ""
                             _streamingReplyText.value = event.accumulatedRaw
                             if (shouldSpeak) {
                                 // Track code fences so code blocks aren't read character-by-character
@@ -475,8 +777,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                         is AiStreamEvent.Completed -> {
                             completed = true
-                            val reply = event.reply
                             _streamingReplyText.value = ""
+                            _generationStatusText.value = ""
+                            val reply = event.reply
+                            memoryNotesManager.appendConversationTurn(displayUserText, reply.banglaText)
                             val savedMsgId = repository.saveMessage(
                                 ChatMessageEntity(
                                     role = "assistant",
@@ -499,6 +803,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
                         is AiStreamEvent.Error -> {
                             _streamingReplyText.value = ""
+                            _generationStatusText.value = ""
                             if (ttsStarted) ttsManager.stop()
                             _assistantError.value = event.message
                             // Log genuine runtime API errors in diagnostics without silent fixing (Rule 9)
@@ -525,17 +830,74 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
             } catch (e: CancellationException) {
                 _streamingReplyText.value = ""
+                _generationStatusText.value = ""
                 if (ttsStarted) ttsManager.stop()
                 throw e
             } catch (e: Exception) {
                 _streamingReplyText.value = ""
+                _generationStatusText.value = ""
                 if (ttsStarted) ttsManager.stop()
                 _assistantError.value = e.localizedMessage ?: "উত্তর তৈরি করতে সমস্যা হয়েছে।"
                 voiceInputManager.stopSession()
             } finally {
                 _isGenerating.value = false
+                _generationStatusText.value = ""
             }
         }
+    }
+
+    private fun findLatestImageMessage(history: List<ChatMessageEntity>): ChatMessageEntity? {
+        return history.asReversed().firstOrNull { msg ->
+            (msg.attachmentKind == "image" || msg.attachmentKind == "generated_image") &&
+                !msg.attachmentPath.isNullOrBlank() &&
+                File(msg.attachmentPath).exists()
+        }
+    }
+
+    private fun isVideoCreationIntent(lower: String, hasImage: Boolean): Boolean {
+        val explicitPhrases = listOf(
+            "create video", "create a video", "make video", "make a video",
+            "generate video", "generate a video", "video from", "turn into video",
+            "animate this", "animate the image", "animate image",
+            "ভিডিও বানা", "ভিডিও তৈরি", "ভিডিও করে দাও", "ভিডিও বানিয়ে", "ভিডিও বানিয়ে", "ভিডিও করো"
+        )
+        if (explicitPhrases.any { lower.contains(it) }) return true
+        if (hasImage && (lower.contains("video") || lower.contains("ভিডিও")) &&
+            !lower.contains("what") && !lower.contains("explain") && !lower.contains("কী")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isImageEditIntent(lower: String): Boolean {
+        val editKeywords = listOf(
+            "remove noise", "denoise", "noise", "clearer", "make it clear", "sharpen",
+            "enhance", "improve quality", "better quality", "upscale", "restore",
+            "edit", "change", "replace", "remove background", "add ", "make the",
+            "filter", "retouch", "brighten", "fix the photo", "fix this photo",
+            "নয়েজ", "নয়েজ", "পরিষ্কার", "ক্লিয়ার", "ক্লিয়ার", "কোয়ালিটি", "কোয়ালিটি",
+            "সুন্দর করো", "এডিট", "বদলে", "পরিবর্তন", "ব্যাকগ্রাউন্ড", "ঝকঝকে", "উন্নত"
+        )
+        return editKeywords.any { lower.contains(it) }
+    }
+
+    private fun isFollowUpImageEdit(lower: String): Boolean {
+        val strictFollowUp = listOf(
+            "remove noise", "denoise", "make it clearer", "improve quality", "enhance the image",
+            "edit the image", "নয়েজ রিমুভ", "নয়েজ রিমুভ", "ছবিটি পরিষ্কার", "ছবি পরিষ্কার",
+            "ছবিটি এডিট", "ছবির কোয়ালিটি", "ছবির কোয়ালিটি"
+        )
+        return strictFollowUp.any { lower.contains(it) }
+    }
+
+    private fun isImageCreationIntent(lower: String): Boolean {
+        val createKeywords = listOf(
+            "generate image", "generate an image", "create image", "create an image",
+            "create a picture", "generate a picture", "draw a picture", "draw an image",
+            "ছবি আঁকো", "ছবি আকো", "ছবি বানাও", "ছবি তৈরি করো", "ছবি বানিয়ে দাও", "ছবি বানিয়ে দাও"
+        )
+        return createKeywords.any { lower.contains(it) }
     }
 
     private fun drainCompletedSentences(
@@ -646,7 +1008,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _isSearchingOnline.value = true
             _onlineSearchError.value = null
-            val result = docSearchService.searchOnlineDocs(query)
+            val result = docSearchService.searchOnlineDocs(
+                query = query,
+                onSiteSafetyVerdict = { _, isSafe, _ ->
+                    if (!isSafe) {
+                        speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_UNSAFE)
+                    }
+                }
+            )
             result.onSuccess { items ->
                 _onlineResults.value = items
             }.onFailure { err ->
@@ -807,9 +1176,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         voiceInputManager.stopSession()
         ttsManager.stop()
 
+        _backgroundVoiceActive.value = true
+        JarvisVoiceForegroundService.startOrUpdate(
+            getApplication(),
+            "Connecting live voice — tap Stop to turn off"
+        )
+
         liveVoiceManager.startSession(
             historyProvider = { repository.getAllMessagesOnce() },
-            memoryNotesProvider = { memoryNotesManager.readNotesBeforeTask(maxChars = 2500) },
+            memoryNotesProvider = {
+                memoryNotesManager.buildMemoryPromptContext(
+                    query = liveUserTranscript.value,
+                    maxLogChars = 5500
+                )
+            },
             onTurnCompleted = { userTxt, assistantTxt ->
                 viewModelScope.launch {
                     if (userTxt.isNotBlank()) {
@@ -832,24 +1212,50 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                     }
+                    if (userTxt.isNotBlank() || assistantTxt.isNotBlank()) {
+                        memoryNotesManager.appendConversationTurn(userTxt, assistantTxt)
+                    }
                 }
             }
         )
     }
 
     private fun handlePendingOwnerApproval(rawText: String, saveUserTurn: Boolean): Boolean {
-        val lower = rawText.trim().lowercase()
-        val isYes = lower in listOf("yes", "y", "ok", "হ্যাঁ", "হ্যা", "ডিলিট করো", "মুছে ফেলো", "ঠিক করো", "আপডেট করো", "যোগ করো") ||
-            lower == "yes delete it" || lower == "yes fix it" || lower == "yes add it" || lower == "yes update"
-        val isNo = lower in listOf("no", "n", "না", "রাখো", "ডিলিট কোরো না", "থাকুক", "দরকার নেই", "বাদ দাও") ||
-            lower.contains("don't delete") || lower.contains("do not delete") || lower.contains("don't add")
+        val trimmed = rawText.trim()
+        val lower = trimmed.lowercase()
+
+        // Allow stopping even if waiting on permission prompts
+        if (_learningPermissionStep.value != LearningPermissionStep.NONE && isStopCodingStudyIntent(lower)) {
+            if (saveUserTurn) {
+                viewModelScope.launch { repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed)) }
+            }
+            stopAutonomousStudy(speakFinalMessage = canUseLocalTts())
+            return true
+        }
+
+        val isYes = lower in listOf(
+            "yes", "y", "yeah", "yep", "sure", "ok", "okay", "yes i am sure", "yes please",
+            "হ্যাঁ", "হ্যা", "ডিলিট করো", "মুছে ফেলো", "ঠিক করো", "আপডেট করো", "যোগ করো", "শুরু করো"
+        ) || lower == "yes delete it" || lower == "yes fix it" || lower == "yes add it" || lower == "yes update" ||
+            lower.startsWith("yes,") || lower.startsWith("yes ")
+        val isNo = lower in listOf(
+            "no", "n", "nope", "nah", "cancel", "না", "রাখো", "ডিলিট কোরো না", "থাকুক", "দরকার নেই", "বাদ দাও", "না থাক"
+        ) || lower.contains("don't delete") || lower.contains("do not delete") || lower.contains("don't add") ||
+            lower.startsWith("no,") || lower.startsWith("no ")
 
         if (!isYes && !isNo) return false
 
         val saveUserIfNeeded: () -> Unit = {
             if (saveUserTurn) {
-                viewModelScope.launch { repository.saveMessage(ChatMessageEntity(role = "user", text = rawText.trim())) }
+                viewModelScope.launch { repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed)) }
             }
+        }
+
+        // 0. Two-step Browser Code Learning confirmation (highest priority when active)
+        if (_learningPermissionStep.value != LearningPermissionStep.NONE) {
+            saveUserIfNeeded()
+            respondToLearningPermission(approved = isYes)
+            return true
         }
 
         // 1. File deletion confirmation
@@ -893,13 +1299,27 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         when {
+            isStopBackgroundVoiceIntent(lower) -> {
+                stopBanglaVoiceInput()
+                postAssistantSystemNote("Background voice stopped.", speak = false)
+            }
+            isMemoryDeleteIntent(lower) -> {
+                handleMemoryDeleteCommand(trimmed, saveUserTurn = false, speakResult = false)
+            }
+            isStopCodingStudyIntent(lower) -> {
+                stopAutonomousStudy(speakFinalMessage = false)
+            }
             lower == "resume" || lower.contains("resume") || lower.contains("রিজিউম") -> {
                 memoryNotesManager.readNotesBeforeTask()
-                autonomousLearner.resumeByOwner()
+                initiateBrowserCodeLearning(openBrowser = true, speakPrompt = false)
             }
             isCodingStudyIntent(lower) -> {
                 memoryNotesManager.readNotesBeforeTask()
-                autonomousLearner.startCourse(openBrowser = !lower.contains("without browser"), restartFromBeginning = false)
+                initiateBrowserCodeLearning(
+                    openBrowser = !lower.contains("without browser"),
+                    speakPrompt = false,
+                    preferredTopic = inferStudyPreferredTopic(lower)
+                )
             }
             isBuildWebProjectIntent(lower) -> {
                 viewModelScope.launch { buildWebProjectInternal(trimmed, saveUserMessage = false) }
@@ -914,30 +1334,52 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 runAppDiagnosticsNow()
             }
             lower.contains("read screen") || lower.contains("what's on screen") || lower.contains("স্ক্রিন পড়") || lower.contains("স্ক্রিন পড়") -> {
-                memoryNotesManager.readNotesBeforeTask()
-                val res = phoneControlBridge.readScreen()
-                _screenSummary.value = res.message
-                postAssistantSystemNote(res.message, speak = false)
+                executePhoneControlWithRecovery(
+                    kind = PhoneControlKind.READ_SCREEN,
+                    queryOrTarget = "",
+                    userPrompt = trimmed,
+                    saveMessages = false
+                )
             }
             lower.contains("open youtube") || lower.contains("open the youtube") || lower.contains("ইউটিউব খোল") -> {
-                memoryNotesManager.readNotesBeforeTask()
                 val q = extractCommandRemainder(trimmed, listOf("open the youtube", "open youtube", "youtube", "ইউটিউব খোলো", "ইউটিউব খোল", "ইউটিউব"))
-                phoneControlBridge.openYouTube(q)
+                executePhoneControlWithRecovery(
+                    kind = PhoneControlKind.OPEN_YOUTUBE,
+                    queryOrTarget = q,
+                    userPrompt = trimmed,
+                    saveMessages = false
+                )
             }
-            lower.contains("open browser") || lower.contains("open the browser") || lower.contains("ব্রাউজার খোল") -> {
-                memoryNotesManager.readNotesBeforeTask()
-                val q = extractCommandRemainder(trimmed, listOf("open the browser", "open browser", "browser", "ব্রাউজার খোলো", "ব্রাউজার খোল", "ব্রাউজার"))
-                phoneControlBridge.openBrowser(q)
+            lower.contains("open browser") || lower.contains("open the browser") || lower.contains("ব্রাউজার খোল") || isDirectWebsiteOpenIntent(lower) -> {
+                val q = extractWebsiteTargetFromCommand(trimmed)
+                executePhoneControlWithRecovery(
+                    kind = PhoneControlKind.OPEN_BROWSER,
+                    queryOrTarget = q,
+                    userPrompt = trimmed,
+                    saveMessages = false
+                )
             }
             lower.startsWith("tap ") || lower.startsWith("click ") || lower.startsWith("ট্যাপ ") -> {
-                memoryNotesManager.readNotesBeforeTask()
                 val target = extractCommandRemainder(trimmed, listOf("tap on", "tap", "click on", "click", "ট্যাপ করো", "ট্যাপ"))
-                if (target.isNotBlank()) phoneControlBridge.tapElement(target)
+                if (target.isNotBlank()) {
+                    executePhoneControlWithRecovery(
+                        kind = PhoneControlKind.TAP_ELEMENT,
+                        queryOrTarget = target,
+                        userPrompt = trimmed,
+                        saveMessages = false
+                    )
+                }
             }
             lower.startsWith("type ") || lower.startsWith("টাইপ ") -> {
-                memoryNotesManager.readNotesBeforeTask()
                 val content = extractCommandRemainder(trimmed, listOf("type", "টাইপ করো", "টাইপ"))
-                if (content.isNotBlank()) phoneControlBridge.typeText(content)
+                if (content.isNotBlank()) {
+                    executePhoneControlWithRecovery(
+                        kind = PhoneControlKind.TYPE_TEXT,
+                        queryOrTarget = content,
+                        userPrompt = trimmed,
+                        saveMessages = false
+                    )
+                }
             }
             lower.contains("clean storage") || lower.contains("free up space") || lower.contains("স্টোরেজ পরিষ্কার") -> {
                 checkStorageAndPromptIfLow(announceOnlyIfLow = false)
@@ -945,21 +1387,106 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun isStopBackgroundVoiceIntent(lower: String): Boolean {
+        return lower.contains("stop voice") ||
+            lower.contains("stop background voice") ||
+            lower.contains("turn off voice") ||
+            lower.contains("stop listening") ||
+            lower.contains("turn off mic") ||
+            lower.contains("ভয়েস বন্ধ") ||
+            lower.contains("ভয়েস বন্ধ") ||
+            lower.contains("মাইক বন্ধ")
+    }
+
+    private fun isMemoryDeleteIntent(lower: String): Boolean {
+        return lower.startsWith("forget ") ||
+            lower.contains("forget that") ||
+            lower.contains("forget about ") ||
+            lower.contains("delete from memory") ||
+            lower.contains("delete my memory") ||
+            lower.contains("clear memory") ||
+            lower.contains("clear all memory") ||
+            lower.contains("remove from memory") ||
+            lower.contains("ভুলে যাও") ||
+            lower.contains("মেমরি মুছ") ||
+            lower.contains("মেমরি ডিলিট")
+    }
+
+    private fun isStopCodingStudyIntent(lower: String): Boolean {
+        val explicitStop = lower.contains("stop learning") ||
+            lower.contains("stop code learning") ||
+            lower.contains("stop coding") ||
+            lower.contains("stop browser learning") ||
+            lower.contains("stop learn code") ||
+            lower.contains("শেখা বন্ধ") ||
+            lower.contains("কোড শেখা বন্ধ") ||
+            lower.contains("পড়া বন্ধ") ||
+            lower.contains("পড়া বন্ধ")
+        val genericStopWhileLearning = (lower == "stop" || lower == "থেমে যাও" || lower == "থামো") &&
+            (autonomousLearner.isActiveOrPaused() || _learningPermissionStep.value != LearningPermissionStep.NONE)
+        return explicitStop || genericStopWhileLearning
+    }
+
     private fun isCodingStudyIntent(lower: String): Boolean {
-        return lower.contains("learn coding") ||
+        return lower.contains("go learn code") ||
+            lower.contains("learn code") ||
+            lower.contains("go learn coding") ||
+            lower.contains("learn coding") ||
             lower.contains("study coding") ||
+            lower.contains("learn cyber") ||
+            lower.contains("go learn cyber") ||
+            lower.contains("cybersecurity") ||
+            lower.contains("cyber security") ||
+            lower.contains("learn security") ||
             lower.contains("learn html") ||
             lower.contains("learn css") ||
             lower.contains("learn javascript") ||
+            lower.contains("learn python") ||
             lower.contains("start learning") ||
             lower.contains("learn to code") ||
+            lower.contains("browser code learning") ||
+            lower.contains("সাইবার সিকিউরিটি") ||
+            lower.contains("সিকিউরিটি শেখ") ||
             lower.contains("কোডিং শেখ") ||
             lower.contains("কোডিং শিখ") ||
+            lower.contains("কোড শেখ") ||
+            lower.contains("কোড শিখ") ||
             lower.contains("html css") ||
             lower.contains("নিজে নিজে শেখ")
     }
 
+    private fun inferStudyPreferredTopic(lower: String): String? {
+        return if ("cyber" in lower || "security" in lower || "সাইবার সিকিউরিটি" in lower || "সিকিউরিটি" in lower) {
+            "Cybersecurity"
+        } else {
+            null
+        }
+    }
+
+    private fun isDirectWebsiteOpenIntent(lower: String): Boolean {
+        val hasOpenVerb = lower.startsWith("open ") || lower.startsWith("visit ") ||
+            lower.startsWith("go to ") || lower.contains(" ওপেন") || lower.contains(" খোল")
+        val hasUrlOrDomain = "http://" in lower || "https://" in lower ||
+            Regex("\\b[a-z0-9-]+\\.[a-z]{2,}\\b").containsMatchIn(lower)
+        return hasOpenVerb && hasUrlOrDomain
+    }
+
+    private fun extractWebsiteTargetFromCommand(full: String): String {
+        val strippedBypass = WebsiteSafetyChecker.stripBypassDirectivesFromQuery(full)
+        val urlMatch = Regex("https?://\\S+", RegexOption.IGNORE_CASE).find(strippedBypass)?.value
+        if (urlMatch != null) return urlMatch.trimEnd(',', '.', ';', ')', '"', '\'')
+        val remainder = extractCommandRemainder(
+            strippedBypass,
+            listOf(
+                "open the browser", "open browser", "ব্রাউজার খোলো", "ব্রাউজার খোল", "ব্রাউজার চালু করো",
+                "browser", "go to", "visit", "open website", "open site", "open", "খোলো", "খোল"
+            )
+        )
+        return remainder
+    }
+
     private fun isBuildWebProjectIntent(lower: String): Boolean {
+        if (lower.contains("function")) return false
         val actionWord = lower.contains("build ") || lower.contains("make ") || lower.contains("create ") ||
             lower.contains("বানাও") || lower.contains("বানিয়ে") || lower.contains("বানিয়ে") || lower.contains("তৈরি")
         val targetWord = lower.contains("game") || lower.contains("website") || lower.contains("web app") ||
@@ -972,11 +1499,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private fun isSelfUpdateIntent(lower: String): Boolean {
         return lower.contains("update yourself") ||
             lower.contains("update your app") ||
+            lower.contains("update the app") ||
+            lower.contains("update app") ||
+            lower.contains("add this function") ||
+            lower.contains("add function") ||
+            lower.contains("add a function") ||
+            lower.contains("add this feature") ||
             lower.contains("add new feature") ||
             lower.contains("add a feature") ||
             lower.contains("নিজেকে আপডেট") ||
             lower.contains("নতুন ফিচার যোগ") ||
-            lower.contains("অ্যাপ আপডেট করো")
+            lower.contains("নতুন ফাংশন যোগ") ||
+            lower.contains("ফাংশন যোগ") ||
+            lower.contains("অ্যাপ আপডেট")
     }
 
     private fun isSuggestionCheckIntent(lower: String): Boolean {
@@ -988,30 +1523,67 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun isDiagnosticsCheckIntent(lower: String): Boolean {
-        return lower.contains("check problems") ||
+        return lower.contains("check the system") ||
+            lower.contains("check system") ||
+            lower.contains("system check") ||
+            lower.contains("run a check") ||
+            lower.contains("run check") ||
+            lower.contains("check if there is any problem") ||
+            lower.contains("if there is any problem") ||
+            lower.contains("is there any problem") ||
+            lower.contains("any problem") ||
+            lower.contains("check problems") ||
             lower.contains("check for bugs") ||
             lower.contains("find problems") ||
             lower.contains("any errors") ||
             lower.contains("সমস্যা দেখ") ||
-            lower.contains("কোনো সমস্যা আছে")
+            lower.contains("কোনো সমস্যা আছে") ||
+            lower.contains("সিস্টেম চেক")
     }
 
     private fun handleAutonomousOwnerCommand(text: String): Boolean {
         val trimmed = text.trim()
         val lower = trimmed.lowercase()
 
-        // 1. Resume paused work
+        // 0. Stop background voice session immediately when requested
+        if (isStopBackgroundVoiceIntent(lower)) {
+            viewModelScope.launch {
+                repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed))
+                stopBanglaVoiceInput()
+                postAssistantSystemNote("Background voice stopped.", speak = false)
+            }
+            return true
+        }
+
+        // 0b. Explicit owner request to delete/forget specific or all memory
+        if (isMemoryDeleteIntent(lower)) {
+            handleMemoryDeleteCommand(trimmed, saveUserTurn = true, speakResult = canUseLocalTts())
+            return true
+        }
+
+        // 1. Stop autonomous code learning immediately when requested
+        if (isStopCodingStudyIntent(lower)) {
+            viewModelScope.launch {
+                memoryNotesManager.appendOwnerInstruction(trimmed)
+                repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed))
+                stopAutonomousStudy(speakFinalMessage = canUseLocalTts())
+            }
+            return true
+        }
+
+        // 1b. Resume paused work (requires 2-step permission before opening browser/learning)
         if (lower == "resume" || lower == "রিজিউম" || lower == "কাজ শুরু করো" || lower == "আবার শুরু করো") {
             viewModelScope.launch {
                 memoryNotesManager.readNotesBeforeTask()
                 repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed))
-                val resumed = autonomousLearner.resumeByOwner()
-                val reply = if (resumed) {
-                    "ঠিক আছে, যেখান থেকে থেমেছিলাম সেখান থেকেই বাকি কাজ চালিয়ে যাচ্ছি।"
+                if (autonomousLearner.canResume() || !autonomousLearner.isActiveOrPaused()) {
+                    initiateBrowserCodeLearning(openBrowser = true, speakPrompt = canUseLocalTts())
                 } else {
-                    "এই মুহূর্তে পজ করা কোনো কাজ নেই। চাইলে HTML, CSS, JavaScript শেখা শুরু করতে বলতে পারেন।"
+                    postAssistantSystemNote(
+                        "শেখার কাজ ইতিমধ্যেই চলছে। থামাতে চাইলে \"stop learning\" বলুন।",
+                        speak = canUseLocalTts()
+                    )
                 }
-                postAssistantSystemNote(reply, speak = canUseLocalTts())
             }
             return true
         }
@@ -1044,17 +1616,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return true
         }
 
-        // 5. Autonomous coding study (checked BEFORE generic "open browser" so "open browser and learn coding" works!)
+        // 5. Autonomous coding / cybersecurity study (checked BEFORE generic "open browser" — always asks 2-step permission!)
         if (isCodingStudyIntent(lower)) {
             viewModelScope.launch {
                 memoryNotesManager.appendOwnerInstruction(trimmed)
                 memoryNotesManager.readNotesBeforeTask()
                 repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed))
                 val openBrowser = !lower.contains("without browser")
-                autonomousLearner.startCourse(openBrowser = openBrowser, restartFromBeginning = false)
-                postAssistantSystemNote(
-                    "ঠিক আছে! আমি `jarvis_memory_notes.md` পড়ে নিয়ে HTML, CSS এবং JavaScript শেখা শুরু করছি (প্রয়োজনে ব্রাউজার খুলে)। ১টি কোর্স সম্পূর্ণ শেষ হলে থেমে আপনাকে জানাব।",
-                    speak = canUseLocalTts()
+                initiateBrowserCodeLearning(
+                    openBrowser = openBrowser,
+                    speakPrompt = canUseLocalTts(),
+                    preferredTopic = inferStudyPreferredTopic(lower)
                 )
             }
             return true
@@ -1064,7 +1636,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (lower.contains("read screen") || lower.contains("what's on screen") || lower.contains("on my screen") ||
             lower.contains("স্ক্রিন পড়") || lower.contains("স্ক্রিন পড়") || lower.contains("স্ক্রিনে কী")
         ) {
-            executePhoneControlCommand(trimmed) { phoneControlBridge.readScreen() }
+            executePhoneControlWithRecovery(
+                kind = PhoneControlKind.READ_SCREEN,
+                queryOrTarget = "",
+                userPrompt = trimmed,
+                saveMessages = true
+            )
             return true
         }
 
@@ -1076,19 +1653,26 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 trimmed,
                 listOf("open the youtube", "open youtube", "ইউটিউব খোলো", "ইউটিউব খোল", "ইউটিউব চালু করো", "youtube খোলো", "youtube")
             )
-            executePhoneControlCommand(trimmed) { phoneControlBridge.openYouTube(query) }
+            executePhoneControlWithRecovery(
+                kind = PhoneControlKind.OPEN_YOUTUBE,
+                queryOrTarget = query,
+                userPrompt = trimmed,
+                saveMessages = true
+            )
             return true
         }
 
-        // 8. Open Browser
+        // 8. Open Browser or any direct website URL (always verified by WebsiteSafetyChecker!)
         if (lower.startsWith("open browser") || lower.startsWith("open the browser") ||
-            lower.contains("ব্রাউজার খোল") || lower.contains("ব্রাউজার চালু")
+            lower.contains("ব্রাউজার খোল") || lower.contains("ব্রাউজার চালু") || isDirectWebsiteOpenIntent(lower)
         ) {
-            val query = extractCommandRemainder(
-                trimmed,
-                listOf("open the browser", "open browser", "ব্রাউজার খোলো", "ব্রাউজার খোল", "ব্রাউজার চালু করো", "browser")
+            val query = extractWebsiteTargetFromCommand(trimmed)
+            executePhoneControlWithRecovery(
+                kind = PhoneControlKind.OPEN_BROWSER,
+                queryOrTarget = query,
+                userPrompt = trimmed,
+                saveMessages = true
             )
-            executePhoneControlCommand(trimmed) { phoneControlBridge.openBrowser(query) }
             return true
         }
 
@@ -1096,7 +1680,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (lower.startsWith("tap ") || lower.startsWith("click ") || lower.startsWith("ট্যাপ ")) {
             val target = extractCommandRemainder(trimmed, listOf("tap on", "tap", "click on", "click", "ট্যাপ করো", "ট্যাপ"))
             if (target.isNotBlank()) {
-                executePhoneControlCommand(trimmed) { phoneControlBridge.tapElement(target) }
+                executePhoneControlWithRecovery(
+                    kind = PhoneControlKind.TAP_ELEMENT,
+                    queryOrTarget = target,
+                    userPrompt = trimmed,
+                    saveMessages = true
+                )
                 return true
             }
         }
@@ -1105,18 +1694,33 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (lower.startsWith("type ") || lower.startsWith("টাইপ ")) {
             val content = extractCommandRemainder(trimmed, listOf("type", "টাইপ করো", "টাইপ"))
             if (content.isNotBlank()) {
-                executePhoneControlCommand(trimmed) { phoneControlBridge.typeText(content) }
+                executePhoneControlWithRecovery(
+                    kind = PhoneControlKind.TYPE_TEXT,
+                    queryOrTarget = content,
+                    userPrompt = trimmed,
+                    saveMessages = true
+                )
                 return true
             }
         }
 
         // 11. Navigation back / home
         if (lower == "go back" || lower == "press back" || lower == "পেছনে যাও") {
-            executePhoneControlCommand(trimmed) { phoneControlBridge.navigateBack() }
+            executePhoneControlWithRecovery(
+                kind = PhoneControlKind.NAVIGATE_BACK,
+                queryOrTarget = "",
+                userPrompt = trimmed,
+                saveMessages = true
+            )
             return true
         }
         if (lower == "go home" || lower == "press home" || lower == "হোমে যাও") {
-            executePhoneControlCommand(trimmed) { phoneControlBridge.navigateHome() }
+            executePhoneControlWithRecovery(
+                kind = PhoneControlKind.NAVIGATE_HOME,
+                queryOrTarget = "",
+                userPrompt = trimmed,
+                saveMessages = true
+            )
             return true
         }
 
@@ -1144,20 +1748,270 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         return false
     }
 
-    private fun executePhoneControlCommand(
+    private enum class PhoneControlKind {
+        READ_SCREEN,
+        OPEN_YOUTUBE,
+        OPEN_BROWSER,
+        TAP_ELEMENT,
+        TYPE_TEXT,
+        NAVIGATE_BACK,
+        NAVIGATE_HOME
+    }
+
+    private fun executePhoneControlWithRecovery(
+        kind: PhoneControlKind,
+        queryOrTarget: String,
         userPrompt: String,
-        action: () -> PhoneActionResult
+        saveMessages: Boolean
     ) {
         viewModelScope.launch {
             memoryNotesManager.appendOwnerInstruction(userPrompt)
             memoryNotesManager.readNotesBeforeTask()
-            repository.saveMessage(ChatMessageEntity(role = "user", text = userPrompt))
-            val res = action()
-            if (res.message.contains("অ্যাপ:") || res.message.contains("[বাটন]")) {
+            if (saveMessages) {
+                repository.saveMessage(ChatMessageEntity(role = "user", text = userPrompt))
+            }
+
+            suspend fun runPhoneActionChecked(
+                expectScreenChange: Boolean,
+                op: suspend () -> PhoneActionResult
+            ): CorrectionAttemptResult<PhoneActionResult> {
+                val accConnected = isAccessibilityConnected.value
+                val beforeDigest = if (expectScreenChange && accConnected) {
+                    phoneControlBridge.captureScreenDigest()
+                } else {
+                    ""
+                }
+                val res = op()
+                if (!res.success) {
+                    return CorrectionAttemptResult(success = false, value = res, errorReason = res.message)
+                }
+                if (expectScreenChange && accConnected && beforeDigest.isNotBlank()) {
+                    delay(360L)
+                    val afterDigest = phoneControlBridge.captureScreenDigest()
+                    if (afterDigest.isNotBlank() && afterDigest == beforeDigest) {
+                        return CorrectionAttemptResult(
+                            success = false,
+                            value = res,
+                            errorReason = "Screen did not change after action.",
+                            screenUnchanged = true
+                        )
+                    }
+                }
+                return CorrectionAttemptResult(success = true, value = res)
+            }
+
+            val expectChange = kind != PhoneControlKind.READ_SCREEN
+            val safetySpeech: (String) -> Unit = { spoken -> speakOutLoudAlways(spoken) }
+            val outcome = selfCorrectionEngine.executeWithSelfCorrection(
+                taskName = "Phone Control (${kind.name.lowercase().replace('_', ' ')})",
+                userGoal = userPrompt,
+                initialSignature = "phone_primary_${kind.name}_$queryOrTarget",
+                screenHintProvider = { phoneControlBridge.readScreenSummaryOrEmpty() },
+                attemptTimeoutMs = 12_000L,
+                initialAttempt = {
+                    runPhoneActionChecked(expectChange) {
+                        when (kind) {
+                            PhoneControlKind.READ_SCREEN -> phoneControlBridge.readScreen()
+                            PhoneControlKind.OPEN_YOUTUBE -> phoneControlBridge.openYouTubeChecked(queryOrTarget, safetySpeech)
+                            PhoneControlKind.OPEN_BROWSER -> phoneControlBridge.openBrowserChecked(queryOrTarget, onVoiceNotice = safetySpeech)
+                            PhoneControlKind.TAP_ELEMENT -> phoneControlBridge.tapElement(queryOrTarget)
+                            PhoneControlKind.TYPE_TEXT -> phoneControlBridge.typeText(queryOrTarget)
+                            PhoneControlKind.NAVIGATE_BACK -> phoneControlBridge.navigateBack()
+                            PhoneControlKind.NAVIGATE_HOME -> phoneControlBridge.navigateHome()
+                        }
+                    }
+                },
+                buildAlternativeStrategies = { _, _ ->
+                    when (kind) {
+                        PhoneControlKind.OPEN_BROWSER -> listOf(
+                            RecoveryStrategy("browser_alt_ddg", "opening verified DuckDuckGo web search URL") {
+                                runPhoneActionChecked(expectScreenChange = false) {
+                                    phoneControlBridge.openAlternateSearchUrlChecked(queryOrTarget, safetySpeech)
+                                }
+                            },
+                            RecoveryStrategy("browser_alt_type_bar", "typing URL or search query into browser bar") {
+                                val targetCandidate = websiteSafetyChecker.normalizeInputToCandidateUrl(queryOrTarget)
+                                val safety = websiteSafetyChecker.checkWebsiteBeforeOpening(targetCandidate, "browsing")
+                                if (!safety.isVerifiedHttpsSafe) {
+                                    safetySpeech(WebsiteSafetyChecker.SPEECH_SITE_UNSAFE)
+                                    CorrectionAttemptResult(success = false, errorReason = "Blocked unsafe site: ${safety.reason}")
+                                } else {
+                                    safetySpeech(WebsiteSafetyChecker.SPEECH_SITE_SAFE)
+                                    runPhoneActionChecked(expectScreenChange = true) {
+                                        val editable = phoneControlBridge.findAlternativeTarget("search", requireEditable = true)
+                                        if (editable != null) phoneControlBridge.tapElement(editable)
+                                        phoneControlBridge.typeText(safety.checkedUrl)
+                                    }
+                                }
+                            },
+                            RecoveryStrategy("browser_alt_home_relaunch", "returning home and opening verified safe browser target") {
+                                phoneControlBridge.navigateHome()
+                                delay(280L)
+                                runPhoneActionChecked(expectScreenChange = false) {
+                                    phoneControlBridge.openBrowserChecked(queryOrTarget, onVoiceNotice = safetySpeech)
+                                }
+                            }
+                        )
+                        PhoneControlKind.OPEN_YOUTUBE -> listOf(
+                            RecoveryStrategy("yt_alt_web_browser", "opening verified mobile YouTube in web browser") {
+                                runPhoneActionChecked(expectScreenChange = false) {
+                                    phoneControlBridge.openBrowserChecked("https://m.youtube.com", onVoiceNotice = safetySpeech)
+                                }
+                            },
+                            RecoveryStrategy("yt_alt_ddg_video", "opening verified DuckDuckGo search fallback") {
+                                runPhoneActionChecked(expectScreenChange = false) {
+                                    phoneControlBridge.openAlternateSearchUrlChecked(queryOrTarget.ifBlank { "youtube" }, safetySpeech)
+                                }
+                            },
+                            RecoveryStrategy("yt_alt_tap_icon", "finding and tapping YouTube on screen") {
+                                val target = phoneControlBridge.findAlternativeTarget("YouTube") ?: "YouTube"
+                                runPhoneActionChecked(expectScreenChange = true) {
+                                    phoneControlBridge.tapElement(target)
+                                }
+                            }
+                        )
+                        PhoneControlKind.TAP_ELEMENT -> listOf(
+                            RecoveryStrategy("tap_alt_fuzzy_label", "matching an alternate button label on screen") {
+                                val alt = phoneControlBridge.findAlternativeTarget(queryOrTarget)
+                                if (alt == null) {
+                                    CorrectionAttemptResult(success = false, errorReason = "No fuzzy UI match found for '$queryOrTarget'.")
+                                } else {
+                                    runPhoneActionChecked(expectScreenChange = true) {
+                                        phoneControlBridge.tapElement(alt)
+                                    }
+                                }
+                            },
+                            RecoveryStrategy("tap_alt_scroll_then_tap", "scrolling down to reveal the target element") {
+                                phoneControlBridge.scrollScreenDown()
+                                delay(360L)
+                                val alt = phoneControlBridge.findAlternativeTarget(queryOrTarget) ?: queryOrTarget
+                                runPhoneActionChecked(expectScreenChange = true) {
+                                    phoneControlBridge.tapElement(alt)
+                                }
+                            },
+                            RecoveryStrategy("tap_alt_back_retry", "stepping back one screen and retrying target") {
+                                phoneControlBridge.navigateBack()
+                                delay(360L)
+                                val alt = phoneControlBridge.findAlternativeTarget(queryOrTarget) ?: queryOrTarget
+                                runPhoneActionChecked(expectScreenChange = true) {
+                                    phoneControlBridge.tapElement(alt)
+                                }
+                            }
+                        )
+                        PhoneControlKind.TYPE_TEXT -> listOf(
+                            RecoveryStrategy("type_alt_focus_search", "focusing a visible search or input box before typing") {
+                                val box = phoneControlBridge.findAlternativeTarget("search", requireEditable = true)
+                                    ?: phoneControlBridge.findAlternativeTarget("type", requireEditable = true)
+                                if (box != null) {
+                                    phoneControlBridge.tapElement(box)
+                                    delay(220L)
+                                }
+                                runPhoneActionChecked(expectScreenChange = true) {
+                                    phoneControlBridge.typeText(queryOrTarget)
+                                }
+                            },
+                            RecoveryStrategy("type_alt_scroll_input", "scrolling to locate an editable field") {
+                                phoneControlBridge.scrollScreenDown()
+                                delay(300L)
+                                val box = phoneControlBridge.findAlternativeTarget("search", requireEditable = true)
+                                    ?: phoneControlBridge.findAlternativeTarget("edit", requireEditable = true)
+                                if (box != null) {
+                                    phoneControlBridge.tapElement(box)
+                                    delay(200L)
+                                }
+                                runPhoneActionChecked(expectScreenChange = true) {
+                                    phoneControlBridge.typeText(queryOrTarget)
+                                }
+                            },
+                            RecoveryStrategy("type_alt_web_search", "sending text as a verified web browser search") {
+                                runPhoneActionChecked(expectScreenChange = false) {
+                                    phoneControlBridge.openAlternateSearchUrlChecked(queryOrTarget, safetySpeech)
+                                }
+                            }
+                        )
+                        PhoneControlKind.NAVIGATE_BACK -> listOf(
+                            RecoveryStrategy("back_alt_wait_retry", "retrying system back after brief UI settle") {
+                                delay(260L)
+                                runPhoneActionChecked(expectScreenChange = true) { phoneControlBridge.navigateBack() }
+                            },
+                            RecoveryStrategy("back_alt_tap_ui_back", "tapping an on-screen Back button") {
+                                val btn = phoneControlBridge.findAlternativeTarget("Back") ?: "Back"
+                                runPhoneActionChecked(expectScreenChange = true) { phoneControlBridge.tapElement(btn) }
+                            },
+                            RecoveryStrategy("back_alt_go_home", "returning cleanly to home screen") {
+                                runPhoneActionChecked(expectScreenChange = true) { phoneControlBridge.navigateHome() }
+                            }
+                        )
+                        PhoneControlKind.NAVIGATE_HOME -> listOf(
+                            RecoveryStrategy("home_alt_wait_retry", "retrying home action after brief pause") {
+                                delay(260L)
+                                runPhoneActionChecked(expectScreenChange = true) { phoneControlBridge.navigateHome() }
+                            },
+                            RecoveryStrategy("home_alt_back_then_home", "pressing back once then home") {
+                                phoneControlBridge.navigateBack()
+                                delay(200L)
+                                runPhoneActionChecked(expectScreenChange = true) { phoneControlBridge.navigateHome() }
+                            },
+                            RecoveryStrategy("home_alt_switch_browser", "switching focus cleanly out of current screen") {
+                                runPhoneActionChecked(expectScreenChange = false) {
+                                    phoneControlBridge.openBrowserChecked("", onVoiceNotice = safetySpeech)
+                                }
+                            }
+                        )
+                        PhoneControlKind.READ_SCREEN -> listOf(
+                            RecoveryStrategy("read_alt_settle_retry", "waiting briefly for window content and reading again") {
+                                delay(300L)
+                                runPhoneActionChecked(expectScreenChange = false) { phoneControlBridge.readScreen() }
+                            },
+                            RecoveryStrategy("read_alt_scroll_refresh", "scrolling screen to refresh accessibility nodes") {
+                                phoneControlBridge.scrollScreenDown()
+                                delay(280L)
+                                runPhoneActionChecked(expectScreenChange = false) { phoneControlBridge.readScreen() }
+                            },
+                            RecoveryStrategy("read_alt_back_read", "going back one screen to read foreground window") {
+                                phoneControlBridge.navigateBack()
+                                delay(280L)
+                                runPhoneActionChecked(expectScreenChange = false) { phoneControlBridge.readScreen() }
+                            }
+                        )
+                    }
+                }
+            )
+
+            val res = outcome.finalValue
+            if (res != null && (res.message.contains("অ্যাপ:") || res.message.contains("[বাটন]"))) {
                 _screenSummary.value = res.message
             }
-            postAssistantSystemNote(res.message, speak = canUseLocalTts())
+
+            if (outcome.initialSucceededDirectly) {
+                val msg = res?.message.orEmpty()
+                if (saveMessages && msg.isNotBlank()) {
+                    postAssistantSystemNote(msg, speak = canUseLocalTts())
+                } else if (kind == PhoneControlKind.READ_SCREEN && msg.isNotBlank()) {
+                    postAssistantSystemNote(msg, speak = false)
+                }
+            } else {
+                // Recovered or failed after 3 tries: ALWAYS speak out loud to the user
+                val detail = outcome.spokenMessage.ifBlank { res?.message.orEmpty() }
+                postAssistantSystemNote(detail, speak = false)
+                speakOutLoudAlways(detail)
+            }
         }
+    }
+
+    private fun speakOutLoudAlways(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        if (liveVoiceManager.isLiveAudioReady()) {
+            val sent = liveVoiceManager.speakSystemNotice(clean)
+            if (sent) return
+        }
+        voiceInputManager.pauseForAssistantOutput()
+        ttsManager.speak(
+            rawText = clean,
+            utteranceId = "selfcorr_${System.currentTimeMillis()}",
+            forceOutLoud = true
+        )
     }
 
     private fun extractCommandRemainder(full: String, prefixes: List<String>): String {
@@ -1203,21 +2057,89 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openBrowserFromAgent(urlOrQuery: String) {
-        memoryNotesManager.readNotesBeforeTask()
-        val res = phoneControlBridge.openBrowser(urlOrQuery)
-        _snackbarMessage.value = res.message
+        viewModelScope.launch {
+            memoryNotesManager.readNotesBeforeTask()
+            val res = phoneControlBridge.openBrowserChecked(urlOrQuery, learningPurpose = "browsing") { spoken ->
+                speakOutLoudAlways(spoken)
+            }
+            _snackbarMessage.value = res.message
+        }
     }
 
     fun openYouTubeFromAgent() {
-        memoryNotesManager.readNotesBeforeTask()
-        val res = phoneControlBridge.openYouTube()
-        _snackbarMessage.value = res.message
+        viewModelScope.launch {
+            memoryNotesManager.readNotesBeforeTask()
+            val res = phoneControlBridge.openYouTubeChecked { spoken ->
+                speakOutLoudAlways(spoken)
+            }
+            _snackbarMessage.value = res.message
+        }
+    }
+
+    fun openExternalWebsiteSafely(rawUrl: String, onAllowed: (String) -> Unit) {
+        if (webProjectBuilder.isOwnLocalGameUrl(rawUrl)) {
+            onAllowed(rawUrl)
+            return
+        }
+        viewModelScope.launch {
+            val safety = websiteSafetyChecker.checkWebsiteBeforeOpening(rawUrl, learningPurpose = "external link")
+            if (safety.isVerifiedHttpsSafe) {
+                speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_SAFE)
+                withContext(Dispatchers.Main) {
+                    onAllowed(safety.checkedUrl)
+                }
+            } else {
+                speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_UNSAFE)
+                val blockMsg = "নিরাপত্তা যাচাইয়ে সাইটটি নিরাপদ নয় (${safety.checkedUrl}): ${safety.reason}। তাই ওপেন করা হয়নি।"
+                _snackbarMessage.value = blockMsg
+                postAssistantSystemNote(blockMsg, speak = false)
+            }
+        }
+    }
+
+    private fun initiateBrowserCodeLearning(
+        openBrowser: Boolean,
+        speakPrompt: Boolean,
+        preferredTopic: String? = null
+    ) {
+        pendingStudyPreferredTopic = preferredTopic
+        val decision = learningPermissionGate.requestSessionStart(openBrowser = openBrowser)
+        _learningPermissionStep.value = decision.step
+        postAssistantSystemNote(decision.promptText, speak = speakPrompt)
+    }
+
+    fun respondToLearningPermission(approved: Boolean) {
+        val decision = learningPermissionGate.handleReply(isYes = approved, isNo = !approved)
+        when (decision) {
+            is LearningGateDecision.AskPrompt -> {
+                _learningPermissionStep.value = decision.step
+                postAssistantSystemNote(decision.promptText, speak = canUseLocalTts())
+            }
+            is LearningGateDecision.ApprovedToStart -> {
+                _learningPermissionStep.value = LearningPermissionStep.NONE
+                val topicToLearn = pendingStudyPreferredTopic
+                pendingStudyPreferredTopic = null
+                memoryNotesManager.readNotesBeforeTask()
+                autonomousLearner.startCourse(
+                    openBrowser = decision.openBrowser,
+                    restartFromBeginning = false,
+                    preferredTopic = topicToLearn
+                )
+                _snackbarMessage.value = "নতুন কোড/সিকিউরিটি শেখা শুরু হয়েছে।"
+            }
+            is LearningGateDecision.Cancelled -> {
+                pendingStudyPreferredTopic = null
+                _learningPermissionStep.value = LearningPermissionStep.NONE
+                _snackbarMessage.value = decision.message
+                postAssistantSystemNote(decision.message, speak = canUseLocalTts())
+            }
+            LearningGateDecision.NotHandled -> Unit
+        }
     }
 
     fun startAutonomousStudy(openBrowser: Boolean) {
         memoryNotesManager.readNotesBeforeTask()
-        autonomousLearner.startCourse(openBrowser = openBrowser, restartFromBeginning = false)
-        _snackbarMessage.value = "HTML, CSS ও JavaScript শেখা শুরু হয়েছে।"
+        initiateBrowserCodeLearning(openBrowser = openBrowser, speakPrompt = canUseLocalTts())
     }
 
     fun pauseAutonomousStudy() {
@@ -1226,7 +2148,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resumeAutonomousStudy() {
         memoryNotesManager.readNotesBeforeTask()
-        autonomousLearner.resumeByOwner()
+        initiateBrowserCodeLearning(openBrowser = true, speakPrompt = canUseLocalTts())
+    }
+
+    fun stopAutonomousStudy(speakFinalMessage: Boolean = canUseLocalTts()) {
+        learningPermissionGate.reset()
+        _learningPermissionStep.value = LearningPermissionStep.NONE
+        autonomousLearner.stopByOwner(emitCompletionMessage = false)
+        _snackbarMessage.value = AutonomousLearnerEngine.COMPLETION_FINAL_MESSAGE
+        postAssistantSystemNote(
+            AutonomousLearnerEngine.COMPLETION_FINAL_MESSAGE,
+            speak = speakFinalMessage
+        )
     }
 
     fun buildWebProject(prompt: String) {
@@ -1248,24 +2181,136 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             repository.saveMessage(ChatMessageEntity(role = "user", text = prompt))
         }
         _isBuildingWebProject.value = true
-        val res = webProjectBuilder.buildWebProject(prompt)
-        _isBuildingWebProject.value = false
-        res.onSuccess { built ->
-            memoryNotesManager.readNotesBeforeTask()
-            val msg = "আপনার \"${built.title}\" ওয়েব অ্যাপ/গেম তৈরি হয়ে গেছে!\nব্রাউজারে খেলতে বা দেখতে নিচের লিংক ওপেন করুন:\n${built.url}"
-            _snackbarMessage.value = "তৈরি সম্পন্ন: ${built.title}"
-            postAssistantSystemNote(msg, speak = canUseLocalTts())
-        }.onFailure { err ->
-            val msg = err.localizedMessage ?: "ওয়েব প্রজেক্ট তৈরি করা যায়নি।"
-            diagnosticsMonitor.reportProblem(
-                key = "web_builder_error",
-                title = "ওয়েব গেম/সাইট তৈরি সমস্যা",
-                simpleExplanation = msg,
-                suspectedFile = "app/src/main/java/com/example/agent/WebProjectBuilder.kt",
-                technicalDetail = msg
+        _isGenerating.value = true
+        _generationStatusText.value = "দ্রুত গেম কোড লেখা হচ্ছে..."
+        _streamingGameCode.value = ""
+        _streamingReplyText.value = ""
+
+        try {
+            var completedProject: BuiltWebProject? = null
+            var completedFromCache = false
+            var primaryError: String? = null
+
+            val finishedInTime = withTimeoutOrNull(45_000L) {
+                webProjectBuilder.streamBuildWebProject(prompt).collect { event ->
+                    when (event) {
+                        is WebBuildEvent.CodeChunk -> {
+                            _generationStatusText.value = ""
+                            _streamingGameCode.value = event.accumulatedCode
+                            _streamingReplyText.value = event.accumulatedCode
+                        }
+                        is WebBuildEvent.Completed -> {
+                            completedProject = event.project
+                            completedFromCache = event.fromCache
+                        }
+                        is WebBuildEvent.Error -> {
+                            primaryError = event.message
+                        }
+                    }
+                }
+                true
+            } ?: false
+
+            _streamingGameCode.value = ""
+            _streamingReplyText.value = ""
+            _generationStatusText.value = ""
+
+            val primaryBuilt = completedProject
+            if (finishedInTime && primaryBuilt != null) {
+                _isBuildingWebProject.value = false
+                _isGenerating.value = false
+                val cacheTag = if (completedFromCache) " (ক্যাশ থেকে দ্রুত লোড)" else ""
+                val msg = "আপনার \"${primaryBuilt.title}\" গেম/অ্যাপ তৈরি হয়ে গেছে$cacheTag!\nখেলতে ওপেন করুন: ${primaryBuilt.url}\nডাউনলোড লিংক: ${primaryBuilt.downloadUrl}"
+                _snackbarMessage.value = "তৈরি সম্পন্ন: ${primaryBuilt.title}"
+                postAssistantSystemNote(msg, speak = canUseLocalTts())
+                return
+            }
+
+            // Primary build failed, mismatched, or timed out -> run fast up-to-3-strategy self-correction
+            _generationStatusText.value = "স্বয়ংক্রিয়ভাবে অন্য উপায়ে ঠিক করে চেষ্টা করছি..."
+            val models = WebProjectBuilder.selectFastFlashModels(userSettings.value.verifiedModelId)
+            val outcome = selfCorrectionEngine.executeWithSelfCorrection(
+                taskName = "Game Builder",
+                userGoal = prompt,
+                initialSignature = "web_build_primary_stream",
+                attemptTimeoutMs = 30_000L,
+                initialAttempt = {
+                    CorrectionAttemptResult(
+                        success = false,
+                        errorReason = primaryError ?: "Streaming build timed out.",
+                        timedOut = !finishedInTime,
+                        wrongResult = primaryError?.contains("match", ignoreCase = true) == true ||
+                            primaryError?.contains("HTML", ignoreCase = true) == true
+                    )
+                },
+                buildAlternativeStrategies = { _, _ ->
+                    val m0 = models.firstOrNull() ?: "gemini-2.5-flash-lite"
+                    val m1 = models.getOrElse(1) { m0 }
+                    val m2 = models.lastOrNull() ?: m0
+                    listOf(
+                        RecoveryStrategy(
+                            signature = "web_retry_1_$m0",
+                            label = "rebuilding compact single-file HTML5 with inline controls"
+                        ) { hint ->
+                            webProjectBuilder.runAlternateBuildAttempt(
+                                userPrompt = prompt,
+                                modelId = m0,
+                                strategyInstruction = "Fix this previous issue: $hint. Output a complete working single-file HTML5 app with <!DOCTYPE html>, <style>, and <script>."
+                            )
+                        },
+                        RecoveryStrategy(
+                            signature = "web_retry_2_$m1",
+                            label = "switching to self-contained HTML5 canvas game loop on $m1"
+                        ) { _ ->
+                            webProjectBuilder.runAlternateBuildAttempt(
+                                userPrompt = prompt,
+                                modelId = m1,
+                                strategyInstruction = "Use an HTML5 <canvas> and simple pointer and keyboard controls. Keep everything in one tiny HTML file with zero external URLs."
+                            )
+                        },
+                        RecoveryStrategy(
+                            signature = "web_retry_3_$m2",
+                            label = "generating simplified minimal playable version on $m2"
+                        ) { _ ->
+                            webProjectBuilder.runAlternateBuildAttempt(
+                                userPrompt = prompt,
+                                modelId = m2,
+                                strategyInstruction = "Write the simplest possible playable single-file HTML5 version with visible Start button, tap controls, and score display."
+                            )
+                        }
+                    )
+                }
             )
-            _snackbarMessage.value = msg
-            postAssistantSystemNote(msg, speak = false)
+
+            _isBuildingWebProject.value = false
+            _isGenerating.value = false
+            _generationStatusText.value = ""
+
+            val recoveredProject = outcome.finalValue
+            if (outcome.recovered && recoveredProject != null) {
+                val msg = "${outcome.spokenMessage}\n\n\"${recoveredProject.title}\" তৈরি হয়ে গেছে!\nখেলতে ওপেন করুন: ${recoveredProject.url}\nডাউনলোড লিংক: ${recoveredProject.downloadUrl}"
+                _snackbarMessage.value = "ঠিক হয়েছে: ${recoveredProject.title}"
+                postAssistantSystemNote(msg, speak = false)
+                speakOutLoudAlways(outcome.spokenMessage)
+            } else {
+                val failMsg = outcome.spokenMessage
+                diagnosticsMonitor.reportProblem(
+                    key = "web_builder_error",
+                    title = "ওয়েব গেম/সাইট তৈরি সমস্যা",
+                    simpleExplanation = failMsg,
+                    suspectedFile = "app/src/main/java/com/example/agent/WebProjectBuilder.kt",
+                    technicalDetail = outcome.lastError
+                )
+                _snackbarMessage.value = failMsg
+                postAssistantSystemNote(failMsg, speak = false)
+                speakOutLoudAlways(failMsg)
+            }
+        } finally {
+            _isBuildingWebProject.value = false
+            _isGenerating.value = false
+            _generationStatusText.value = ""
+            _streamingGameCode.value = ""
+            _streamingReplyText.value = ""
         }
     }
 
@@ -1284,19 +2329,35 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun confirmPendingSelfUpdate() {
         val req = pendingUpdateApproval.value ?: return
         viewModelScope.launch {
-            val result = selfMaintenance.executeApprovedSelfUpdate(req.description)
-            when (result) {
-                is MaintenanceStatus.Finished -> {
-                    val linkPart = if (result.linkUrl.isNotBlank()) "\n${result.linkUrl}" else ""
-                    val msg = "${result.message}\n${result.simpleSummary}$linkPart"
-                    _snackbarMessage.value = result.message
-                    postAssistantSystemNote(msg, speak = canUseLocalTts())
-                }
-                is MaintenanceStatus.Failed -> {
-                    _snackbarMessage.value = result.message
-                    postAssistantSystemNote(result.message, speak = false)
-                }
-                else -> Unit
+            val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
+                updateDescription = req.description,
+                correctionEngine = selfCorrectionEngine
+            )
+            handleSelfUpdateOutcome(outcome)
+        }
+    }
+
+    private fun handleSelfUpdateOutcome(outcome: com.example.agent.SelfCorrectionOutcome<MaintenanceStatus.Finished>) {
+        val finished = outcome.finalValue
+        when {
+            outcome.initialSucceededDirectly && finished != null -> {
+                val linkPart = if (finished.linkUrl.isNotBlank()) "\n${finished.linkUrl}" else ""
+                val msg = "${finished.message}\n${finished.simpleSummary}$linkPart"
+                _snackbarMessage.value = finished.message
+                postAssistantSystemNote(msg, speak = canUseLocalTts())
+            }
+            outcome.recovered && finished != null -> {
+                val linkPart = if (finished.linkUrl.isNotBlank()) "\n${finished.linkUrl}" else ""
+                val msg = "${outcome.spokenMessage}\n${finished.message}\n${finished.simpleSummary}$linkPart"
+                _snackbarMessage.value = finished.message
+                postAssistantSystemNote(msg, speak = false)
+                speakOutLoudAlways(outcome.spokenMessage)
+            }
+            else -> {
+                val failMsg = outcome.spokenMessage
+                _snackbarMessage.value = failMsg
+                postAssistantSystemNote(failMsg, speak = false)
+                speakOutLoudAlways(failMsg)
             }
         }
     }
@@ -1328,20 +2389,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val sug = selfMaintenance.acceptPendingSuggestionAndPrepareUpdate() ?: return
         viewModelScope.launch {
             val desc = "Add suggested feature: ${sug.title} — ${sug.simpleDescription}"
-            val result = selfMaintenance.executeApprovedSelfUpdate(desc)
-            when (result) {
-                is MaintenanceStatus.Finished -> {
-                    val linkPart = if (result.linkUrl.isNotBlank()) "\n${result.linkUrl}" else ""
-                    val msg = "${result.message}\n${result.simpleSummary}$linkPart"
-                    _snackbarMessage.value = result.message
-                    postAssistantSystemNote(msg, speak = canUseLocalTts())
-                }
-                is MaintenanceStatus.Failed -> {
-                    _snackbarMessage.value = result.message
-                    postAssistantSystemNote(result.message, speak = false)
-                }
-                else -> Unit
-            }
+            val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
+                updateDescription = desc,
+                correctionEngine = selfCorrectionEngine
+            )
+            handleSelfUpdateOutcome(outcome)
         }
     }
 
@@ -1352,24 +2404,80 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         postAssistantSystemNote(msg, speak = false)
     }
 
+    private fun handleMemoryDeleteCommand(
+        rawCommand: String,
+        saveUserTurn: Boolean,
+        speakResult: Boolean
+    ) {
+        viewModelScope.launch {
+            if (saveUserTurn) {
+                repository.saveMessage(ChatMessageEntity(role = "user", text = rawCommand))
+            }
+            val lower = rawCommand.lowercase()
+            if (lower.contains("all memory") || lower.contains("everything") || lower.contains("সব মেমরি") || lower == "forget all") {
+                memoryNotesManager.clearAllNotes()
+                val msg = "আপনার নির্দেশমতো সংরক্ষিত সব মেমরি মুছে ফেলা হয়েছে।"
+                _snackbarMessage.value = msg
+                postAssistantSystemNote(msg, speak = speakResult)
+            } else {
+                val target = extractCommandRemainder(
+                    rawCommand,
+                    listOf(
+                        "forget about", "forget that", "forget",
+                        "delete from memory", "delete my memory", "remove from memory",
+                        "clear memory about", "ভুলে যাও", "মেমরি মুছে ফেলো", "মেমরি মুছো", "মেমরি ডিলিট করো"
+                    )
+                )
+                val removed = memoryNotesManager.forgetMatchingMemories(target.ifBlank { rawCommand })
+                val msg = if (removed > 0) {
+                    "আপনার নির্দেশমতো \"$target\" সম্পর্কিত $removed টি মেমরি মুছে ফেলা হয়েছে।"
+                } else {
+                    "\"$target\" সম্পর্কিত কোনো সংরক্ষিত মেমরি পাওয়া যায়নি; অন্য মেমরি অক্ষত আছে।"
+                }
+                _snackbarMessage.value = msg
+                postAssistantSystemNote(msg, speak = speakResult)
+            }
+        }
+    }
+
     fun runAppDiagnosticsNow() {
-        val found = diagnosticsMonitor.runHealthCheck(
-            hasApiKey = hasApiKey.value,
-            isAccessibilityConnected = isAccessibilityConnected.value,
-            memoryNotesBytes = memoryNotesManager.getFileSizeBytes(),
-            isWebServerRunning = true
-        )
-        if (found.isEmpty()) {
-            val msg = "সবকিছু ঠিকঠাক কাজ করছে—অ্যাপের ভেতরে কোনো ত্রুটি পাওয়া যায়নি।"
-            _snackbarMessage.value = msg
-            postAssistantSystemNote(msg, speak = false)
-        } else {
-            val first = found.first()
-            selfMaintenance.queueProblemForPermission(first)
-            postAssistantSystemNote(
-                "সমস্যা পাওয়া গেছে (${first.title}): ${first.simpleExplanation}\nআপনার অনুমতি ছাড়া ঠিক করব না। সমস্যাটি কি ঠিক করব? \"yes\" বা \"no\" বলুন।",
-                speak = false
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val network = cm?.activeNetwork
+            val caps = network?.let { cm.getNetworkCapabilities(it) }
+            val netOk = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            val micOk = ContextCompat.checkSelfPermission(
+                app,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
+            val report = diagnosticsMonitor.runFastSystemCheck(
+                hasApiKey = hasApiKey.value,
+                isNetworkConnected = netOk,
+                isAccessibilityConnected = isAccessibilityConnected.value,
+                hasMicPermission = micOk,
+                isSpeechAvailable = voiceInputManager.isAvailable(),
+                memoryNotesBytes = memoryNotesManager.getFileSizeBytes()
             )
+            val conciseResult = selfMaintenance.summarizeFastSystemCheck(report)
+            _snackbarMessage.value = if (report.problems.isEmpty()) {
+                "সিস্টেম চেক সম্পন্ন (${report.elapsedMs}ms)"
+            } else {
+                "${report.problems.size}টি সমস্যা পাওয়া গেছে"
+            }
+            val firstFixable = report.problems.firstOrNull {
+                it.id != "no_internet" && it.id != "missing_api_key" && it.id != "missing_mic_permission"
+            }
+            if (firstFixable != null) {
+                selfMaintenance.queueProblemForPermission(firstFixable)
+                postAssistantSystemNote(
+                    "$conciseResult\nFix \"${firstFixable.title}\"? Say \"yes\" or \"no\".",
+                    speak = canUseLocalTts()
+                )
+            } else {
+                postAssistantSystemNote(conciseResult, speak = canUseLocalTts())
+            }
         }
     }
 
@@ -1544,5 +2652,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         liveVoiceManager.destroy()
         voiceInputManager.destroy()
         ttsManager.shutdown()
+        JarvisVoiceForegroundService.stopService(getApplication())
     }
 }
