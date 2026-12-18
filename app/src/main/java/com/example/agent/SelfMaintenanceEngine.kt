@@ -1511,7 +1511,8 @@ class SelfMaintenanceEngine(
                     genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                 }
                 lower.startsWith("gemini-3") || lower.startsWith("gemini-4") -> {
-                    genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
+                    // Compatible with models supporting disabled or lower budget thinking config
+                    genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 1024))
                 }
             }
         }
