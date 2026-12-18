@@ -1374,9 +1374,22 @@ class SelfMaintenanceEngine(
     suspend fun generateImageWithAi(prompt: String): Result<String> = withContext(Dispatchers.IO) {
         val apiKey = secureKeyStore.getApiKeyResult().getOrNull()
             ?: return@withContext Result.failure(Exception("Gemini API Key missing for image generation"))
-        val res = callGeminiSimple(apiKey, "Generate an image or describe visual for: $prompt", maxOutputTokens = 2000, temperature = 0.7)
+        val enhancedPrompt = "Generate a high-quality visual description, prompt, or multimedia asset specification for: $prompt"
+        val res = callGeminiSimple(apiKey, enhancedPrompt, maxOutputTokens = 2048, temperature = 0.7)
         if (res.isNullOrBlank()) {
             Result.failure(Exception(lastModelError.ifBlank { "Image generation response was empty" }))
+        } else {
+            Result.success(res)
+        }
+    }
+
+    suspend fun generateVideoWithAi(prompt: String, durationSeconds: Int = 5): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = secureKeyStore.getApiKeyResult().getOrNull()
+            ?: return@withContext Result.failure(Exception("Gemini API Key missing for video generation"))
+        val videoPrompt = "Create a detailed scene-by-scene storyboard, motion script, and video generation prompt for: $prompt (Duration: $durationSeconds seconds)"
+        val res = callGeminiSimple(apiKey, videoPrompt, maxOutputTokens = 2560, temperature = 0.75)
+        if (res.isNullOrBlank()) {
+            Result.failure(Exception(lastModelError.ifBlank { "Video generation response was empty" }))
         } else {
             Result.success(res)
         }
