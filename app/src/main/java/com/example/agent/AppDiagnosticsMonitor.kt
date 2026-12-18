@@ -106,7 +106,40 @@ class AppDiagnosticsMonitor(context: Context) {
 
     fun checkMediaSubsystems(hasApiKey: Boolean): Boolean {
         // Verifies image and video generation prerequisites
-        return hasApiKey
+        val imageSubsystemOk = hasApiKey && appContext.filesDir.exists()
+        val videoSubsystemOk = hasApiKey && android.os.Environment.getExternalStorageState() == android.os.Environment.MEDIA_MOUNTED
+        if (!imageSubsystemOk) {
+            reportProblem(
+                key = "image_gen_issue",
+                title = "ইমেজ তৈরি করার সাবসিস্টেম সমস্যা",
+                simpleExplanation = "ইমেজ জেনারেশনের জন্য API Key এবং স্টোরেজ পারমিশন সঠিকভাবে কনফিগার করা দরকার।",
+                suspectedFile = "app/src/main/java/com/example/agent/AppDiagnosticsMonitor.kt",
+                technicalDetail = "imageSubsystemOk == false"
+            )
+        } else {
+            resolveProblem(
+                key = "image_gen_issue"
+            )
+        }
+        if (!videoSubsystemOk) {
+            reportProblem(
+                key = "video_gen_issue",
+                title = "ভিডিও তৈরি করার সাবসিস্টেম সমস্যা",
+                simpleExplanation = "ভিডিও প্রসেসিং ও রেন্ডারিংয়ের জন্য এক্সটার্নাল স্টোরেজ ও API Key সঠিক থাকা প্রয়োজন।",
+                suspectedFile = "app/src/main/java/com/example/agent/AppDiagnosticsMonitor.kt",
+                technicalDetail = "videoSubsystemOk == false"
+            )
+        } else {
+            resolveProblem(
+                key = "video_gen_issue"
+            )
+        }
+        return hasApiKey && imageSubsystemOk && videoSubsystemOk
+    }
+
+    fun diagnoseMediaGeneration(hasApiKey: Boolean): String {
+        val ok = checkMediaSubsystems(hasApiKey)
+        return if (ok) "Media subsystems (Image & Video) are fully operational." else "Media subsystems require attention. Check API Key and storage permissions."
     }
 
     fun runHealthCheck(
