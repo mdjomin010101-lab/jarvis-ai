@@ -231,6 +231,7 @@ class SelfCorrectionEngine(
             val genConfig = JSONObject()
                 .put("temperature", 0.1)
                 .put("maxOutputTokens", 90)
+                .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             SelfMaintenanceEngine.applyThinkingOffConfig(modelId, genConfig)
 
             val payload = JSONObject()
