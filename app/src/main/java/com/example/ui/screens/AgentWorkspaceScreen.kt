@@ -22,9 +22,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Games
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Pause
@@ -32,13 +34,17 @@ import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material.icons.rounded.Source
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -54,6 +60,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.agent.AutonomousStudyState
@@ -66,6 +74,7 @@ import com.example.agent.MaintenanceStatus
 import com.example.agent.PauseReason
 import com.example.agent.StorageStatus
 import com.example.data.local.GitHubRepoConfig
+import com.example.ui.GitHubTestState
 import com.example.ui.components.SelfMaintenanceSection
 import com.example.ui.theme.JarvisAmber
 import com.example.ui.theme.JarvisCyan
@@ -103,6 +112,7 @@ fun AgentWorkspaceScreen(
     pendingSuggestion: FeatureSuggestion?,
     backups: List<BackupRecord>,
     gitHubConfig: GitHubRepoConfig,
+    gitHubTestState: GitHubTestState = GitHubTestState.Idle,
     onRequestSelfUpdate: (String) -> Unit,
     onCheckFeatureSuggestion: () -> Unit,
     onAcceptSuggestion: () -> Unit,
@@ -112,13 +122,17 @@ fun AgentWorkspaceScreen(
     onDismissProblem: (DetectedProblem) -> Unit,
     onCreateManualBackup: () -> Unit,
     onRestoreBackup: (BackupRecord) -> Unit,
-    onSaveGitHubConfig: (owner: String, repo: String, branch: String, token: String) -> Unit,
+    onSaveGitHubRepoAndToken: (repoFullName: String, token: String) -> Unit,
+    onTestGitHubConnection: (repoFullName: String, token: String) -> Unit,
     onClearGitHubConfig: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var gamePrompt by remember { mutableStateOf("") }
     var showFullNotes by remember { mutableStateOf(false) }
+    var repoInput by remember(gitHubConfig.repoFullName) { mutableStateOf(gitHubConfig.repoFullName) }
+    var tokenInput by remember { mutableStateOf("") }
+    var showTokenText by remember { mutableStateOf(false) }
 
     var hasPhonePerm by remember {
         mutableStateOf(
@@ -153,6 +167,233 @@ fun AgentWorkspaceScreen(
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.primary
             )
+
+            // 0. GitHub Repository & Token Configuration Card (for autonomous self-updates)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(
+                    1.dp,
+                    if (gitHubConfig.isConfigured) JarvisEmerald.copy(alpha = 0.6f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("github_section_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Source, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Text("GitHub Self-Update Repository", style = MaterialTheme.typography.titleMedium)
+                        }
+                        Surface(
+                            color = if (gitHubConfig.isConfigured) JarvisEmerald.copy(alpha = 0.16f) else JarvisAmber.copy(alpha = 0.16f),
+                            shape = MaterialTheme.shapes.extraSmall
+                        ) {
+                            Text(
+                                text = if (gitHubConfig.isConfigured) "Connected" else "Not Connected",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (gitHubConfig.isConfigured) JarvisEmerald else JarvisAmber,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Connect your GitHub repository so Jarvis can back up, commit self-updates, and monitor builds automatically. Stored with AES-GCM encryption.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedTextField(
+                        value = repoInput,
+                        onValueChange = { repoInput = it },
+                        label = { Text("Repository (username/repo)") },
+                        placeholder = { Text("e.g. mdjomin010101-lab/jarvis-ai") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("github_repo_input")
+                    )
+
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = { Text("GitHub Personal Access Token") },
+                        placeholder = {
+                            Text(
+                                if (gitHubConfig.hasToken) {
+                                    "Token encrypted & saved (paste new token to replace)"
+                                } else {
+                                    "ghp_... or github_pat_..."
+                                }
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (showTokenText) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showTokenText = !showTokenText },
+                                modifier = Modifier.testTag("github_token_toggle_visibility")
+                            ) {
+                                Icon(
+                                    imageVector = if (showTokenText) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showTokenText) "Hide GitHub token" else "Show GitHub token"
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("github_token_input")
+                    )
+
+                    val isTesting = gitHubTestState is GitHubTestState.Testing
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                onSaveGitHubRepoAndToken(repoInput, tokenInput)
+                                if (tokenInput.isNotBlank()) {
+                                    tokenInput = ""
+                                    showTokenText = false
+                                }
+                            },
+                            enabled = repoInput.isNotBlank() &&
+                                (tokenInput.isNotBlank() || gitHubConfig.hasToken) &&
+                                !isTesting,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("github_save_button")
+                        ) {
+                            Text("Save")
+                        }
+
+                        OutlinedButton(
+                            onClick = { onTestGitHubConnection(repoInput, tokenInput) },
+                            enabled = (repoInput.isNotBlank() || gitHubConfig.hasRepoTarget) &&
+                                (tokenInput.isNotBlank() || gitHubConfig.hasToken) &&
+                                !isTesting,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("github_test_button")
+                        ) {
+                            Text("Test")
+                        }
+
+                        if (gitHubConfig.hasRepoTarget || gitHubConfig.hasToken) {
+                            OutlinedButton(
+                                onClick = {
+                                    repoInput = ""
+                                    tokenInput = ""
+                                    showTokenText = false
+                                    onClearGitHubConfig()
+                                },
+                                enabled = !isTesting,
+                                modifier = Modifier.testTag("github_clear_button")
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+
+                    when (gitHubTestState) {
+                        GitHubTestState.Idle -> {
+                            if (gitHubConfig.isConfigured) {
+                                Text(
+                                    text = "Active target: ${gitHubConfig.repoFullName} (branch: ${gitHubConfig.branch})",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                    color = JarvisEmerald
+                                )
+                            }
+                        }
+                        GitHubTestState.Testing -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Testing write access to repository...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        is GitHubTestState.Success -> {
+                            Surface(
+                                color = JarvisEmerald.copy(alpha = 0.14f),
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("github_status_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = JarvisEmerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = gitHubTestState.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                        is GitHubTestState.Error -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("github_status_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = gitHubTestState.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // 1. Phone Control (Accessibility) & Call Pause Card
             Card(
@@ -626,8 +867,6 @@ fun AgentWorkspaceScreen(
                 onDismissProblem = onDismissProblem,
                 onCreateManualBackup = onCreateManualBackup,
                 onRestoreBackup = onRestoreBackup,
-                onSaveGitHubConfig = onSaveGitHubConfig,
-                onClearGitHubConfig = onClearGitHubConfig,
                 onOpenUrl = onOpenBuiltUrl
             )
 

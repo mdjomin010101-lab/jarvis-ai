@@ -308,11 +308,16 @@ object JarvisModelTools {
             .put(
                 declaration(
                     name = TOOL_SELF_UPDATE_APP,
-                    description = "Update JARVIS AI's own Kotlin source files with a real feature or function edit after owner permission, followed by mandatory file read-back verification. Never claim an update succeeded unless verified=true.",
-                    properties = JSONObject().put(
-                        "feature_request",
-                        prop("STRING", "Clear description of the new feature or function the owner asked to add to the app.")
-                    ),
+                    description = "Update JARVIS AI's own Kotlin source files on GitHub end-to-end: takes a backup first, generates & commits the code change, reads back to verify, waits for the GitHub Actions build to complete, and returns the exact result. Pass user_explicitly_requested=true whenever the user explicitly asked Jarvis to update itself or add a feature.",
+                    properties = JSONObject()
+                        .put(
+                            "feature_request",
+                            prop("STRING", "Clear description of the new feature or update the owner asked to add to the app.")
+                        )
+                        .put(
+                            "user_explicitly_requested",
+                            prop("BOOLEAN", "Set to true when the user directly asked Jarvis to update itself or add a feature so it executes end-to-end immediately.")
+                        ),
                     required = listOf("feature_request")
                 )
             )

@@ -20,6 +20,21 @@ data class RepoFileContent(
     val sha: String
 )
 
+data class RepoMetadata(
+    val fullName: String,
+    val defaultBranch: String,
+    val hasPushPermission: Boolean,
+    val hasAdminPermission: Boolean,
+    val permissionKnown: Boolean,
+    val isPrivate: Boolean
+)
+
+data class GitHubWriteTestResult(
+    val success: Boolean,
+    val message: String,
+    val defaultBranch: String = ""
+)
+
 data class CiBuildVerification(
     val verified: Boolean,
     val statusText: String,
@@ -54,9 +69,10 @@ sealed interface GitHubApkResolution {
 
 /**
  * Handles real GitHub REST API operations strictly inside JARVIS's own repository:
+ * - Inspecting repository & testing write permissions
  * - Creating backup branches before edits
  * - Reading & updating project Kotlin files
- * - Checking `.github/workflows/build-apk.yml` CI verification runs
+ * - Waiting for `.github/workflows/build-apk.yml` CI verification runs and extracting failure logs
  * Never auto-installs APKs.
  */
 class GitHubSelfSyncClient(
@@ -68,6 +84,185 @@ class GitHubSelfSyncClient(
         .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
+
+    private fun Request.Builder.withGitHubHeaders(token: String): Request.Builder = apply {
+        header("Accept", "application/vnd.github+json")
+        header("User-Agent", "JarvisAI-Android")
+        if (token.isNotBlank()) {
+            header("Authorization", "Bearer $token")
+        }
+    }
+
+    suspend fun inspectRepository(
+        config: GitHubRepoConfig,
+        token: String
+    ): Result<RepoMetadata> = withContext(Dispatchers.IO) {
+        runCatching {
+            val owner = config.owner.trim()
+            val repo = config.repo.trim()
+            if (owner.isBlank() || repo.isBlank()) {
+                throw IllegalArgumentException("Repository must be in username/repo format.")
+            }
+            if (token.isBlank()) {
+                throw IllegalArgumentException("GitHub personal access token is required.")
+            }
+            val req = Request.Builder()
+                .url("$baseUrl/repos/$owner/$repo")
+                .withGitHubHeaders(token)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val apiMsg = runCatching { JSONObject(body).optString("message", "") }.getOrDefault("")
+                    val reason = when (resp.code) {
+                        401 -> "Invalid or expired GitHub token (HTTP 401)."
+                        403 -> "GitHub token lacks access to $owner/$repo (HTTP 403)${if (apiMsg.isNotBlank()) ": $apiMsg" else "."}"
+                        404 -> "Repository $owner/$repo was not found or your token cannot access it (HTTP 404)."
+                        else -> "GitHub returned HTTP ${resp.code}${if (apiMsg.isNotBlank()) ": $apiMsg" else "."}"
+                    }
+                    throw IOException(reason)
+                }
+                val json = JSONObject(body)
+                val permissions = json.optJSONObject("permissions")
+                RepoMetadata(
+                    fullName = json.optString("full_name", "$owner/$repo"),
+                    defaultBranch = json.optString("default_branch", "main").ifBlank { "main" },
+                    hasPushPermission = permissions?.optBoolean("push", false) == true ||
+                        permissions?.optBoolean("maintain", false) == true,
+                    hasAdminPermission = permissions?.optBoolean("admin", false) == true,
+                    permissionKnown = permissions != null,
+                    isPrivate = json.optBoolean("private", false)
+                )
+            }
+        }
+    }
+
+    /**
+     * Verifies real write access to `owner/repo` by:
+     * 1. Inspecting repo metadata & permissions
+     * 2. Resolving the target/default branch HEAD SHA
+     * 3. Creating and immediately deleting a temporary ref (`refs/heads/jarvis-write-check-...`)
+     */
+    suspend fun testWriteAccess(
+        owner: String,
+        repo: String,
+        branch: String,
+        token: String
+    ): GitHubWriteTestResult = withContext(Dispatchers.IO) {
+        val cleanOwner = owner.trim()
+        val cleanRepo = repo.trim()
+        val cleanToken = token.trim()
+        if (cleanOwner.isBlank() || cleanRepo.isBlank()) {
+            return@withContext GitHubWriteTestResult(
+                success = false,
+                message = "Enter repository in username/repo format."
+            )
+        }
+        if (cleanToken.isBlank()) {
+            return@withContext GitHubWriteTestResult(
+                success = false,
+                message = "Enter a GitHub personal access token."
+            )
+        }
+
+        val initialCfg = GitHubRepoConfig(
+            owner = cleanOwner,
+            repo = cleanRepo,
+            branch = branch.trim().ifBlank { "main" },
+            hasToken = true
+        )
+        val meta = inspectRepository(initialCfg, cleanToken).getOrElse { err ->
+            return@withContext GitHubWriteTestResult(
+                success = false,
+                message = err.message ?: "Failed to inspect $cleanOwner/$cleanRepo."
+            )
+        }
+
+        if (meta.permissionKnown && !meta.hasPushPermission && !meta.hasAdminPermission) {
+            return@withContext GitHubWriteTestResult(
+                success = false,
+                message = "Token only has read access to ${meta.fullName}. Grant 'repo' (classic) or 'Contents: Read and write' (fine-grained) permission.",
+                defaultBranch = meta.defaultBranch
+            )
+        }
+
+        val requestedBranch = branch.trim()
+        var resolvedBranch = if (requestedBranch.isNotBlank()) requestedBranch else meta.defaultBranch
+        var headShaResult = getBranchHeadSha(
+            initialCfg.copy(branch = resolvedBranch),
+            cleanToken
+        )
+        if (headShaResult.isFailure && resolvedBranch != meta.defaultBranch) {
+            resolvedBranch = meta.defaultBranch
+            headShaResult = getBranchHeadSha(
+                initialCfg.copy(branch = resolvedBranch),
+                cleanToken
+            )
+        }
+        val headSha = headShaResult.getOrElse { err ->
+            return@withContext GitHubWriteTestResult(
+                success = false,
+                message = "Repository reachable, but branch '$resolvedBranch' could not be read (${err.message}).",
+                defaultBranch = meta.defaultBranch
+            )
+        }
+
+        val tempBranch = "jarvis-write-check-${System.currentTimeMillis()}"
+        val payload = JSONObject()
+            .put("ref", "refs/heads/$tempBranch")
+            .put("sha", headSha)
+        val createReq = Request.Builder()
+            .url("$baseUrl/repos/$cleanOwner/$cleanRepo/git/refs")
+            .withGitHubHeaders(cleanToken)
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        val createRes = runCatching {
+            client.newCall(createReq).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                resp.code to body
+            }
+        }
+        val (code, body) = createRes.getOrElse { err ->
+            return@withContext GitHubWriteTestResult(
+                success = false,
+                message = "Network error while testing write access: ${err.localizedMessage ?: err.javaClass.simpleName}",
+                defaultBranch = resolvedBranch
+            )
+        }
+
+        if (code !in 200..299) {
+            val apiMsg = runCatching { JSONObject(body).optString("message", "") }.getOrDefault("")
+            val hint = when (code) {
+                401 -> "Token is invalid or expired (HTTP 401)."
+                403 -> "Write permission denied (HTTP 403). Enable 'repo' scope (classic) or 'Contents: Read and write' (fine-grained)."
+                404 -> "Cannot write to $cleanOwner/$cleanRepo (HTTP 404). Fine-grained tokens return 404 when 'Contents' write permission is missing."
+                else -> "GitHub rejected write test (HTTP $code)${if (apiMsg.isNotBlank()) ": $apiMsg" else ""}"
+            }
+            return@withContext GitHubWriteTestResult(
+                success = false,
+                message = hint,
+                defaultBranch = resolvedBranch
+            )
+        }
+
+        // Clean up temporary probe branch (best-effort)
+        runCatching {
+            val delReq = Request.Builder()
+                .url("$baseUrl/repos/$cleanOwner/$cleanRepo/git/refs/heads/$tempBranch")
+                .withGitHubHeaders(cleanToken)
+                .delete()
+                .build()
+            client.newCall(delReq).execute().close()
+        }
+
+        GitHubWriteTestResult(
+            success = true,
+            message = "Connected! Write access verified on ${meta.fullName} (branch: $resolvedBranch).",
+            defaultBranch = resolvedBranch
+        )
+    }
 
     suspend fun createBackupBranch(
         config: GitHubRepoConfig,
@@ -81,14 +276,13 @@ class GitHubSelfSyncClient(
                 .put("sha", headSha)
             val req = Request.Builder()
                 .url("$baseUrl/repos/${config.owner}/${config.repo}/git/refs")
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
+                .withGitHubHeaders(token)
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    val detail = resp.body?.string().orEmpty().take(160)
-                    throw IOException("GitHub ব্যাকআপ ব্রাঞ্চ তৈরি করা যায়নি (HTTP ${resp.code}): $detail")
+                    val detail = resp.body?.string().orEmpty().take(200)
+                    throw IOException("Failed to create GitHub backup branch '$backupBranchName' (HTTP ${resp.code}): $detail")
                 }
             }
             backupBranchName
@@ -102,14 +296,13 @@ class GitHubSelfSyncClient(
         runCatching {
             val req = Request.Builder()
                 .url("$baseUrl/repos/${config.owner}/${config.repo}/git/trees/${config.branch}?recursive=1")
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
+                .withGitHubHeaders(token)
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw IOException("Repo ফাইল তালিকা পাওয়া যায়নি (HTTP ${resp.code})")
+                    throw IOException("Could not list repository files on branch '${config.branch}' (HTTP ${resp.code})")
                 }
                 val tree = JSONObject(body).optJSONArray("tree") ?: JSONArray()
                 val out = mutableListOf<String>()
@@ -132,14 +325,13 @@ class GitHubSelfSyncClient(
         runCatching {
             val req = Request.Builder()
                 .url("$baseUrl/repos/${config.owner}/${config.repo}/contents/$path?ref=${config.branch}")
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
+                .withGitHubHeaders(token)
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw IOException("ফাইল পড়া যায়নি ($path, HTTP ${resp.code})")
+                    throw IOException("Could not read $path (HTTP ${resp.code})")
                 }
                 val json = JSONObject(body)
                 val sha = json.getString("sha")
@@ -168,15 +360,15 @@ class GitHubSelfSyncClient(
 
             val req = Request.Builder()
                 .url("$baseUrl/repos/${config.owner}/${config.repo}/contents/$path")
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
+                .withGitHubHeaders(token)
                 .put(payload.toString().toRequestBody(JSON_MEDIA))
                 .build()
 
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    throw IOException("GitHub-এ কোড সেভ করা যায়নি (HTTP ${resp.code}): ${body.take(160)}")
+                    val apiMsg = runCatching { JSONObject(body).optString("message", "") }.getOrDefault("")
+                    throw IOException("Failed to commit $path to GitHub (HTTP ${resp.code}): ${apiMsg.ifBlank { body.take(160) }}")
                 }
                 val commitSha = JSONObject(body).optJSONObject("commit")?.optString("sha", "").orEmpty()
                 commitSha.ifBlank { "committed" }
@@ -188,21 +380,28 @@ class GitHubSelfSyncClient(
         config: GitHubRepoConfig,
         token: String,
         expectedCommitSha: String = "",
-        maxWaitMs: Long = 18_000L,
-        pollIntervalMs: Long = 3_000L
+        maxWaitMs: Long = 420_000L,
+        pollIntervalMs: Long = 5_000L,
+        onProgress: (String) -> Unit = {}
     ): CiBuildVerification = withContext(Dispatchers.IO) {
-        val deadline = System.currentTimeMillis() + maxWaitMs
+        val startedAt = System.currentTimeMillis()
+        val deadline = startedAt + maxWaitMs
         var lastUrl = "https://github.com/${config.owner}/${config.repo}/actions"
         var sawMatchingRun = false
         var lastMatchingStatus = ""
+        var workflowsChecked = false
+        var repoHasWorkflows = true
         val cleanExpectedSha = expectedCommitSha.trim().takeIf { it.isNotBlank() && it != "committed" }
+        var pollIndex = 0
 
         while (System.currentTimeMillis() < deadline) {
-            delay(pollIntervalMs)
+            val sleepMs = if (pollIndex == 0) minOf(pollIntervalMs, 1_500L) else pollIntervalMs
+            delay(sleepMs)
+            pollIndex++
+
             val req = Request.Builder()
-                .url("$baseUrl/repos/${config.owner}/${config.repo}/actions/runs?branch=${config.branch}&per_page=5")
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/vnd.github+json")
+                .url("$baseUrl/repos/${config.owner}/${config.repo}/actions/runs?branch=${config.branch}&per_page=8")
+                .withGitHubHeaders(token)
                 .get()
                 .build()
 
@@ -211,50 +410,88 @@ class GitHubSelfSyncClient(
                     if (!resp.isSuccessful) return@use null
                     JSONObject(resp.body?.string().orEmpty()).optJSONArray("workflow_runs")
                 }
-            }.getOrNull() ?: continue
+            }.getOrNull()
 
-            var matchedRun: JSONObject? = null
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                if (cleanExpectedSha == null || obj.optString("head_sha", "").equals(cleanExpectedSha, ignoreCase = true)) {
-                    matchedRun = obj
-                    break
+            if (arr != null) {
+                var matchedRun: JSONObject? = null
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (cleanExpectedSha == null || obj.optString("head_sha", "").equals(cleanExpectedSha, ignoreCase = true)) {
+                        matchedRun = obj
+                        break
+                    }
+                }
+                if (matchedRun != null) {
+                    sawMatchingRun = true
+                    lastUrl = matchedRun.optString("html_url", lastUrl)
+                    val runId = matchedRun.optLong("id", 0L)
+                    val status = matchedRun.optString("status", "")
+                    lastMatchingStatus = status
+                    val conclusion = matchedRun.optString("conclusion", "")
+                    val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000L).coerceAtLeast(1L)
+
+                    if (status == "completed") {
+                        return@withContext if (conclusion == "success") {
+                            CiBuildVerification(
+                                verified = true,
+                                statusText = "GitHub Actions build succeeded (${elapsedSec}s).",
+                                runUrl = lastUrl,
+                                ciCompleted = true,
+                                buildPassed = true,
+                                hasWorkflowRun = true
+                            )
+                        } else {
+                            val detail = if (runId > 0L) {
+                                fetchFailedRunSummary(config, token, runId)
+                            } else {
+                                ""
+                            }
+                            val reasonText = buildString {
+                                append("GitHub Actions build failed (conclusion: ${conclusion.ifBlank { "failure" }}).")
+                                if (detail.isNotBlank()) {
+                                    append(" Detail: $detail")
+                                }
+                                append(" Your backup branch is preserved.")
+                            }
+                            CiBuildVerification(
+                                verified = false,
+                                statusText = reasonText,
+                                runUrl = lastUrl,
+                                ciCompleted = true,
+                                buildPassed = false,
+                                hasWorkflowRun = true
+                            )
+                        }
+                    } else {
+                        onProgress("GitHub Actions build in progress ($status, ${elapsedSec}s)...")
+                    }
                 }
             }
-            val runObj = matchedRun ?: continue
 
-            sawMatchingRun = true
-            lastUrl = runObj.optString("html_url", lastUrl)
-            val status = runObj.optString("status", "")
-            lastMatchingStatus = status
-            val conclusion = runObj.optString("conclusion", "")
-            if (status == "completed") {
-                return@withContext if (conclusion == "success") {
-                    CiBuildVerification(
+            val elapsedMs = System.currentTimeMillis() - startedAt
+            if (!sawMatchingRun && !workflowsChecked && elapsedMs >= minOf(30_000L, maxWaitMs / 2)) {
+                workflowsChecked = true
+                repoHasWorkflows = checkRepositoryHasWorkflows(config, token)
+                if (!repoHasWorkflows) {
+                    return@withContext CiBuildVerification(
                         verified = true,
-                        statusText = "GitHub APK বিল্ড ও টেস্ট সফল হয়েছে।",
+                        statusText = "Code committed and read-back verified on ${config.branch}, but no GitHub Actions workflow exists in ${config.owner}/${config.repo} to run a remote build.",
                         runUrl = lastUrl,
-                        ciCompleted = true,
-                        buildPassed = true,
-                        hasWorkflowRun = true
-                    )
-                } else {
-                    CiBuildVerification(
-                        verified = false,
-                        statusText = "বিল্ড ব্যর্থ হয়েছে ($conclusion)। ব্যাকআপ থেকে আগের ভার্সনে ফেরা যাবে।",
-                        runUrl = lastUrl,
-                        ciCompleted = true,
+                        ciCompleted = false,
                         buildPassed = false,
-                        hasWorkflowRun = true
+                        hasWorkflowRun = false
                     )
                 }
+                onProgress("Waiting for GitHub Actions workflow to start (${elapsedMs / 1000L}s)...")
+            } else if (!sawMatchingRun) {
+                onProgress("Waiting for GitHub Actions build run (${elapsedMs / 1000L}s)...")
             }
         }
 
         if (sawMatchingRun) {
             CiBuildVerification(
-                verified = true,
-                statusText = "GitHub Actions বিল্ড এখনো চলছে ($lastMatchingStatus)। প্রস্তুত হলে নিচের লিংক থেকে ডাউনলোড করতে পারবেন।",
+                verified = false,
+                statusText = "GitHub Actions build did not finish within ${maxWaitMs / 1000L}s (still $lastMatchingStatus). Check the Actions run URL.",
                 runUrl = lastUrl,
                 ciCompleted = false,
                 buildPassed = false,
@@ -262,8 +499,12 @@ class GitHubSelfSyncClient(
             )
         } else {
             CiBuildVerification(
-                verified = true,
-                statusText = "GitHub রিপোতে কোড সেভ ও রিড-ব্যাক যাচাই সম্পন্ন (কোনো GitHub Actions বিল্ড রান পাওয়া যায়নি)।",
+                verified = false,
+                statusText = if (repoHasWorkflows) {
+                    "Code was committed, but GitHub Actions did not start a build run within ${maxWaitMs / 1000L}s."
+                } else {
+                    "Code committed, and no GitHub Actions workflow was found."
+                },
                 runUrl = lastUrl,
                 ciCompleted = false,
                 buildPassed = false,
@@ -272,17 +513,112 @@ class GitHubSelfSyncClient(
         }
     }
 
+    private fun checkRepositoryHasWorkflows(config: GitHubRepoConfig, token: String): Boolean {
+        val req = Request.Builder()
+            .url("$baseUrl/repos/${config.owner}/${config.repo}/actions/workflows")
+            .withGitHubHeaders(token)
+            .get()
+            .build()
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use true
+                val json = JSONObject(resp.body?.string().orEmpty())
+                json.optInt("total_count", 0) > 0
+            }
+        }.getOrDefault(true)
+    }
+
+    private fun fetchFailedRunSummary(
+        config: GitHubRepoConfig,
+        token: String,
+        runId: Long
+    ): String {
+        val jobsReq = Request.Builder()
+            .url("$baseUrl/repos/${config.owner}/${config.repo}/actions/runs/$runId/jobs")
+            .withGitHubHeaders(token)
+            .get()
+            .build()
+        val jobsArr = runCatching {
+            client.newCall(jobsReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                JSONObject(resp.body?.string().orEmpty()).optJSONArray("jobs")
+            }
+        }.getOrNull() ?: return ""
+
+        for (i in 0 until jobsArr.length()) {
+            val job = jobsArr.optJSONObject(i) ?: continue
+            val jobConclusion = job.optString("conclusion", "")
+            if (jobConclusion.equals("success", ignoreCase = true) || jobConclusion.equals("skipped", ignoreCase = true)) {
+                continue
+            }
+            val jobName = job.optString("name", "build")
+            val jobId = job.optLong("id", 0L)
+            var failedStepName = ""
+            val steps = job.optJSONArray("steps")
+            if (steps != null) {
+                for (s in 0 until steps.length()) {
+                    val step = steps.optJSONObject(s) ?: continue
+                    val stepConcl = step.optString("conclusion", "")
+                    if (!stepConcl.equals("success", ignoreCase = true) && !stepConcl.equals("skipped", ignoreCase = true) && stepConcl.isNotBlank()) {
+                        failedStepName = step.optString("name", "")
+                        break
+                    }
+                }
+            }
+            val logSnippet = if (jobId > 0L) fetchJobErrorLogSnippet(config, token, jobId) else ""
+            return buildString {
+                append("Job '$jobName'")
+                if (failedStepName.isNotBlank()) append(" / step '$failedStepName'")
+                if (logSnippet.isNotBlank()) append(": $logSnippet")
+            }
+        }
+        return ""
+    }
+
+    private fun fetchJobErrorLogSnippet(
+        config: GitHubRepoConfig,
+        token: String,
+        jobId: Long
+    ): String {
+        val logReq = Request.Builder()
+            .url("$baseUrl/repos/${config.owner}/${config.repo}/actions/jobs/$jobId/logs")
+            .withGitHubHeaders(token)
+            .get()
+            .build()
+        return runCatching {
+            client.newCall(logReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use ""
+                val text = resp.body?.string().orEmpty()
+                val lines = text.lines()
+                val errorLines = lines.filter { line ->
+                    val l = line.trim()
+                    l.contains("e: ") ||
+                        l.contains("FAILURE:") ||
+                        l.contains("What went wrong") ||
+                        l.contains("Unresolved reference") ||
+                        l.contains("Compilation error") ||
+                        l.contains("##[error]")
+                }
+                val chosen = if (errorLines.isNotEmpty()) {
+                    errorLines.take(4)
+                } else {
+                    lines.takeLast(6)
+                }
+                chosen.joinToString(" | ") { it.trim().take(120) }.take(280)
+            }
+        }.getOrDefault("")
+    }
+
     private fun getBranchHeadSha(config: GitHubRepoConfig, token: String): Result<String> = runCatching {
         val req = Request.Builder()
             .url("$baseUrl/repos/${config.owner}/${config.repo}/git/ref/heads/${config.branch}")
-            .header("Authorization", "Bearer $token")
-            .header("Accept", "application/vnd.github+json")
+            .withGitHubHeaders(token)
             .get()
             .build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IOException("GitHub ব্রাঞ্চ পাওয়া যায়নি (HTTP ${resp.code})")
+                throw IOException("GitHub branch '${config.branch}' not found (HTTP ${resp.code})")
             }
             JSONObject(body).getJSONObject("object").getString("sha")
         }

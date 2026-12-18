@@ -410,6 +410,72 @@ class JarvisFeaturesUnitTest {
         assertTrue(DocSearchService.MULTI_LANGUAGE_SOURCES.any { it.language == "Cybersecurity" })
     }
 
+    @Test
+    fun `github credential store parses owner and repo formats cleanly`() {
+        assertEquals(
+            "octocat" to "jarvis-ai",
+            com.example.data.local.GitHubCredentialStore.parseOwnerAndRepo("octocat/jarvis-ai")
+        )
+        assertEquals(
+            "octocat" to "jarvis-ai",
+            com.example.data.local.GitHubCredentialStore.parseOwnerAndRepo("https://github.com/octocat/jarvis-ai.git")
+        )
+        assertEquals(
+            "octocat" to "jarvis-ai",
+            com.example.data.local.GitHubCredentialStore.parseOwnerAndRepo("http://github.com/octocat/jarvis-ai/")
+        )
+        assertEquals(null, com.example.data.local.GitHubCredentialStore.parseOwnerAndRepo(""))
+        assertEquals(null, com.example.data.local.GitHubCredentialStore.parseOwnerAndRepo("onlyowner"))
+        assertEquals(null, com.example.data.local.GitHubCredentialStore.parseOwnerAndRepo("bad owner/repo"))
+
+        val partial = GitHubRepoConfig(owner = "octocat", repo = "jarvis-ai", hasToken = false)
+        assertTrue(partial.hasRepoTarget)
+        assertFalse(partial.isConfigured)
+        assertEquals("octocat/jarvis-ai", partial.repoFullName)
+    }
+
+    @Test
+    fun `github self sync client rejects missing repo or token immediately`() = kotlinx.coroutines.runBlocking {
+        val client = com.example.agent.GitHubSelfSyncClient("http://127.0.0.1:1")
+
+        val missingRepo = client.testWriteAccess("", "jarvis-ai", "main", "ghp_validtoken")
+        assertFalse(missingRepo.success)
+        assertTrue(missingRepo.message.contains("username/repo", ignoreCase = true))
+
+        val missingToken = client.testWriteAccess("octocat", "jarvis-ai", "main", "   ")
+        assertFalse(missingToken.success)
+        assertTrue(missingToken.message.contains("token", ignoreCase = true))
+    }
+
+    @Test
+    fun `gemini live voice manager sensitivity gain amplifies soft speech without integer overflow`() {
+        fun encodePcm16(sample: Short): ByteArray = byteArrayOf(
+            (sample.toInt() and 0xFF).toByte(),
+            ((sample.toInt() shr 8) and 0xFF).toByte()
+        )
+        fun decodePcm16(bytes: ByteArray): Short {
+            val lo = bytes[0].toInt() and 0xFF
+            val hi = bytes[1].toInt()
+            return ((hi shl 8) or lo).toShort()
+        }
+
+        val softPcm = encodePcm16(300)
+        val atMin = com.example.voice.GeminiLiveVoiceManager.applyMicSensitivityGain(softPcm, 0.1f)
+        assertEquals(300, decodePcm16(atMin).toInt())
+
+        val atHigh = com.example.voice.GeminiLiveVoiceManager.applyMicSensitivityGain(softPcm, 0.75f)
+        val boostedSample = decodePcm16(atHigh).toInt()
+        assertTrue("Expected >3x gain at 0.75f sensitivity, got $boostedSample", boostedSample >= 1000)
+
+        val loudPositive = encodePcm16(30_000)
+        val clampedPos = decodePcm16(com.example.voice.GeminiLiveVoiceManager.applyMicSensitivityGain(loudPositive, 1.0f)).toInt()
+        assertTrue("Expected positive soft-clipped sample <= 32767, got $clampedPos", clampedPos in 26_000..32_767)
+
+        val loudNegative = encodePcm16(-30_000)
+        val clampedNeg = decodePcm16(com.example.voice.GeminiLiveVoiceManager.applyMicSensitivityGain(loudNegative, 1.0f)).toInt()
+        assertTrue("Expected negative soft-clipped sample >= -32768, got $clampedNeg", clampedNeg in -32_768..-26_000)
+    }
+
     private fun assertNotNull(value: Any?) {
         assertTrue(value != null)
     }

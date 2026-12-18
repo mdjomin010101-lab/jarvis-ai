@@ -20,6 +20,9 @@ data class GitHubRepoConfig(
     val branch: String = "main",
     val hasToken: Boolean = false
 ) {
+    val repoFullName: String
+        get() = if (owner.isNotBlank() && repo.isNotBlank()) "$owner/$repo" else ""
+
     val hasRepoTarget: Boolean
         get() = owner.isNotBlank() && repo.isNotBlank()
 
@@ -28,15 +31,34 @@ data class GitHubRepoConfig(
 }
 
 /**
- * Encrypts the optional GitHub Personal Access Token using Android Keystore (AES-GCM)
+ * Encrypts the GitHub Personal Access Token using Android Keystore (AES-GCM)
  * so JARVIS can create backup branches and commit self-updates strictly inside the
- * owner's own repository when explicitly instructed or approved.
+ * owner's own repository when instructed or approved.
  */
 class GitHubCredentialStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _config = MutableStateFlow(loadConfigInternal())
     val config: StateFlow<GitHubRepoConfig> = _config.asStateFlow()
+
+    fun saveRepoAndToken(
+        repoFullName: String,
+        rawToken: String,
+        branch: String = ""
+    ): Result<GitHubRepoConfig> {
+        val parsed = parseOwnerAndRepo(repoFullName)
+            ?: return Result.failure(
+                IllegalArgumentException("Enter the repository in the format username/repo (e.g. octocat/jarvis-ai).")
+            )
+        val effectiveBranch = branch.trim()
+            .ifBlank { _config.value.branch.ifBlank { "main" } }
+        return saveConfig(
+            owner = parsed.first,
+            repo = parsed.second,
+            branch = effectiveBranch,
+            rawToken = rawToken
+        )
+    }
 
     fun saveConfig(
         owner: String,
@@ -50,7 +72,12 @@ class GitHubCredentialStore(context: Context) {
         val cleanToken = rawToken.trim()
 
         if (cleanOwner.isBlank() || cleanRepo.isBlank()) {
-            return Result.failure(IllegalArgumentException("GitHub owner এবং repository নাম দিন।"))
+            return Result.failure(IllegalArgumentException("Enter a valid GitHub repository in username/repo format."))
+        }
+
+        val hasExistingToken = getTokenResult().isSuccess
+        if (cleanToken.isBlank() && !hasExistingToken) {
+            return Result.failure(IllegalArgumentException("Please enter your GitHub personal access token."))
         }
 
         return runCatching {
@@ -71,30 +98,49 @@ class GitHubCredentialStore(context: Context) {
                 edit.putString(KEY_TOKEN_IV, ivB64)
                     .putString(KEY_TOKEN_CIPHER, cipherB64)
             }
-            edit.apply()
+            if (!edit.commit()) {
+                error("Could not persist GitHub credentials to local storage.")
+            }
+            if (cleanToken.isNotBlank()) {
+                val roundTrip = getTokenResult().getOrThrow()
+                if (roundTrip != cleanToken) {
+                    error("Encrypted GitHub token verification failed.")
+                }
+            }
             val updated = loadConfigInternal()
             _config.value = updated
             updated
         }
     }
 
+    fun updateBranch(branch: String) {
+        val cleanBranch = branch.trim()
+        if (cleanBranch.isBlank()) return
+        prefs.edit().putString(KEY_BRANCH, cleanBranch).commit()
+        _config.value = loadConfigInternal()
+    }
+
     fun getTokenResult(): Result<String> {
         val ivB64 = prefs.getString(KEY_TOKEN_IV, null)
         val cipherB64 = prefs.getString(KEY_TOKEN_CIPHER, null)
         if (ivB64.isNullOrBlank() || cipherB64.isNullOrBlank()) {
-            return Result.failure(IllegalStateException("GitHub টোকেন সেট করা নেই।"))
+            return Result.failure(IllegalStateException("GitHub personal access token is not saved."))
         }
         return runCatching {
             val iv = Base64.decode(ivB64, Base64.NO_WRAP)
             val encrypted = Base64.decode(cipherB64, Base64.NO_WRAP)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_LENGTH, iv))
-            String(cipher.doFinal(encrypted), StandardCharsets.UTF_8).trim()
+            val plain = String(cipher.doFinal(encrypted), StandardCharsets.UTF_8).trim()
+            if (plain.isEmpty()) {
+                error("Saved GitHub token is empty.")
+            }
+            plain
         }
     }
 
     fun clearConfig() {
-        prefs.edit().clear().apply()
+        prefs.edit().clear().commit()
         _config.value = GitHubRepoConfig()
     }
 
@@ -140,5 +186,24 @@ class GitHubCredentialStore(context: Context) {
         private const val KEY_BRANCH = "gh_branch"
         private const val KEY_TOKEN_IV = "gh_token_iv"
         private const val KEY_TOKEN_CIPHER = "gh_token_cipher"
+
+        fun parseOwnerAndRepo(raw: String): Pair<String, String>? {
+            var cleaned = raw.trim()
+            if (cleaned.isBlank()) return null
+            cleaned = cleaned
+                .removePrefix("https://github.com/")
+                .removePrefix("http://github.com/")
+                .removePrefix("github.com/")
+                .trim('/')
+            if (cleaned.endsWith(".git", ignoreCase = true)) {
+                cleaned = cleaned.dropLast(4)
+            }
+            val parts = cleaned.split('/').map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.size != 2) return null
+            val owner = parts[0]
+            val repo = parts[1]
+            if (owner.any { it.isWhitespace() } || repo.any { it.isWhitespace() }) return null
+            return owner to repo
+        }
     }
 }

@@ -29,7 +29,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,7 +37,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.agent.BackupRecord
 import com.example.agent.DetectedProblem
@@ -66,17 +64,10 @@ fun SelfMaintenanceSection(
     onDismissProblem: (DetectedProblem) -> Unit,
     onCreateManualBackup: () -> Unit,
     onRestoreBackup: (BackupRecord) -> Unit,
-    onSaveGitHubConfig: (owner: String, repo: String, branch: String, token: String) -> Unit,
-    onClearGitHubConfig: () -> Unit,
     onOpenUrl: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var updateInput by remember { mutableStateOf("") }
-    var showGitHubForm by remember { mutableStateOf(false) }
-    var ghOwner by remember(gitHubConfig.owner) { mutableStateOf(gitHubConfig.owner) }
-    var ghRepo by remember(gitHubConfig.repo) { mutableStateOf(gitHubConfig.repo) }
-    var ghBranch by remember(gitHubConfig.branch) { mutableStateOf(gitHubConfig.branch) }
-    var ghToken by remember { mutableStateOf("") }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -209,15 +200,23 @@ fun SelfMaintenanceSection(
                         Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Text("নিজেকে আপডেট, ব্যাকআপ ও ডায়াগনস্টিকস", style = MaterialTheme.typography.titleMedium)
                     }
-                    TextButton(onClick = { showGitHubForm = !showGitHubForm }) {
-                        Text(if (gitHubConfig.isConfigured) "GitHub যুক্ত ✓" else "GitHub লিংক")
+                    Surface(
+                        color = if (gitHubConfig.isConfigured) JarvisEmerald.copy(alpha = 0.14f) else JarvisAmber.copy(alpha = 0.14f),
+                        shape = MaterialTheme.shapes.extraSmall
+                    ) {
+                        Text(
+                            text = if (gitHubConfig.isConfigured) gitHubConfig.repoFullName else "GitHub required",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (gitHubConfig.isConfigured) JarvisEmerald else JarvisAmber,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
                 }
 
                 when (maintenanceStatus) {
                     MaintenanceStatus.Idle -> {
                         Text(
-                            text = "যেকোনো আপডেট বা ফিক্সের আগে জার্ভিস ব্যাকআপ নেয়, নিজের প্রজেক্টের কোড আপডেট ও টেস্ট করে, কখনো নিজে ইনস্টল করে না—এবং আপনার স্পষ্ট অনুমতি ছাড়া কিছু বদলায় না।",
+                            text = "যেকোনো আপডেটের আগে জার্ভিস ব্যাকআপ নেয়, সংযুক্ত GitHub রিপোতে কোড পরিবর্তন ও পুশ করে এবং বিল্ড শেষ হওয়া পর্যন্ত অপেক্ষা করে ফলাফল জানায়।",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -268,78 +267,15 @@ fun SelfMaintenanceSection(
                     }
                 }
 
-                if (showGitHubForm) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "GitHub Repo সংযোগ (নিজের প্রজেক্টে কোড সেভ ও APK টেস্টের জন্য):",
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                            OutlinedTextField(
-                                value = ghOwner,
-                                onValueChange = { ghOwner = it },
-                                label = { Text("GitHub Username / Owner") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = ghRepo,
-                                    onValueChange = { ghRepo = it },
-                                    label = { Text("Repo নাম") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = ghBranch,
-                                    onValueChange = { ghBranch = it },
-                                    label = { Text("Branch") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.7f)
-                                )
-                            }
-                            OutlinedTextField(
-                                value = ghToken,
-                                onValueChange = { ghToken = it },
-                                label = { Text("GitHub Token (এনক্রিপ্টেড থাকবে)") },
-                                visualTransformation = PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = {
-                                        onSaveGitHubConfig(ghOwner, ghRepo, ghBranch, ghToken)
-                                        ghToken = ""
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("সংরক্ষণ করুন")
-                                }
-                                if (gitHubConfig.isConfigured) {
-                                    OutlinedButton(onClick = onClearGitHubConfig) {
-                                        Text("মুছুন")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
                 OutlinedTextField(
                     value = updateInput,
                     onValueChange = { updateInput = it },
                     label = { Text("কী নতুন ফিচার বা আপডেট চান?") },
                     placeholder = { Text("যেমন: ভয়েস কমান্ড শর্টকাট বা ডেট-টাইম হেল্পার যোগ করো") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("self_update_input")
                 )
 
                 Button(
@@ -356,7 +292,13 @@ fun SelfMaintenanceSection(
                 ) {
                     Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("আপডেট প্রস্তুত করো (অনুমতি নিয়ে)")
+                    Text(
+                        if (maintenanceStatus is MaintenanceStatus.Working) {
+                            "Updating & Waiting for Build..."
+                        } else {
+                            "Start Self-Update (Backup, Push & Build)"
+                        }
+                    )
                 }
 
                 Row(

@@ -1320,6 +1320,142 @@ class ExampleRobolectricTest {
             vm.ttsManager.shutdown()
         }
     }
+
+    @Test
+    fun `github self sync client tests write access for writable, read-only, and missing repos`(): Unit = runBlocking {
+        var deletedProbeRef = false
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            val (code, body) = when {
+                method == "GET" && path == "/repos/octocat/jarvis-ai" ->
+                    200 to """{"full_name":"octocat/jarvis-ai","default_branch":"main","permissions":{"push":true,"admin":false},"private":false}"""
+                method == "GET" && path == "/repos/octocat/jarvis-ai/git/ref/heads/main" ->
+                    200 to """{"object":{"sha":"deadbeef1234"}}"""
+                method == "POST" && path == "/repos/octocat/jarvis-ai/git/refs" ->
+                    201 to """{"ref":"refs/heads/jarvis-write-check"}"""
+                method == "DELETE" && path.startsWith("/repos/octocat/jarvis-ai/git/refs/heads/jarvis-write-check-") -> {
+                    deletedProbeRef = true
+                    204 to ""
+                }
+                method == "GET" && path == "/repos/octocat/readonly" ->
+                    200 to """{"full_name":"octocat/readonly","default_branch":"main","permissions":{"push":false,"admin":false},"private":false}"""
+                method == "GET" && path == "/repos/octocat/missing" ->
+                    404 to """{"message":"Not Found"}"""
+                else -> 404 to """{"message":"Unhandled $method $path"}"""
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            if (code == 204) {
+                ex.sendResponseHeaders(204, -1)
+            } else {
+                ex.sendResponseHeaders(code, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+        }
+        server.start()
+        try {
+            val client = com.example.agent.GitHubSelfSyncClient("http://127.0.0.1:${server.address.port}")
+
+            val ok = client.testWriteAccess("octocat", "jarvis-ai", "main", "ghp_validtoken")
+            assertTrue("Expected write test to succeed: ${ok.message}", ok.success)
+            assertEquals("main", ok.defaultBranch)
+            assertTrue("Expected temporary probe branch to be deleted", deletedProbeRef)
+
+            val readOnly = client.testWriteAccess("octocat", "readonly", "main", "ghp_readonly")
+            assertFalse(readOnly.success)
+            assertTrue(readOnly.message.contains("read access", ignoreCase = true))
+
+            val missing = client.testWriteAccess("octocat", "missing", "main", "ghp_token")
+            assertFalse(missing.success)
+            assertTrue(missing.message.contains("404") || missing.message.contains("not found", ignoreCase = true))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `github self sync client waits for CI completion, extracts failure details, and never verifies timeout`(): Unit = runBlocking {
+        var scenario = "success_after_wait"
+        var runsPollCount = 0
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val (code, body) = when {
+                path == "/repos/octocat/jarvis-ai/actions/runs" && scenario == "success_after_wait" -> {
+                    runsPollCount++
+                    if (runsPollCount == 1) {
+                        200 to """{"workflow_runs":[{"id":10,"head_sha":"sha1","status":"in_progress","conclusion":null,"html_url":"https://github.com/octocat/jarvis-ai/actions/runs/10"}]}"""
+                    } else {
+                        200 to """{"workflow_runs":[{"id":10,"head_sha":"sha1","status":"completed","conclusion":"success","html_url":"https://github.com/octocat/jarvis-ai/actions/runs/10"}]}"""
+                    }
+                }
+                path == "/repos/octocat/jarvis-ai/actions/runs" && scenario == "failure_with_logs" ->
+                    200 to """{"workflow_runs":[{"id":42,"head_sha":"sha2","status":"completed","conclusion":"failure","html_url":"https://github.com/octocat/jarvis-ai/actions/runs/42"}]}"""
+                path == "/repos/octocat/jarvis-ai/actions/runs/42/jobs" ->
+                    200 to """{"jobs":[{"id":77,"name":"build-debug","conclusion":"failure","steps":[{"name":"Assemble Debug","conclusion":"failure"}]}]}"""
+                path == "/repos/octocat/jarvis-ai/actions/jobs/77/logs" ->
+                    200 to "Step starting...\ne: MainActivity.kt:12: Unresolved reference: foo\nBuild failed."
+                path == "/repos/octocat/jarvis-ai/actions/runs" && scenario == "always_in_progress" ->
+                    200 to """{"workflow_runs":[{"id":99,"head_sha":"sha3","status":"in_progress","conclusion":null,"html_url":"https://github.com/octocat/jarvis-ai/actions/runs/99"}]}"""
+                else -> 404 to """{"message":"not found"}"""
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(code, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val cfg = com.example.data.local.GitHubRepoConfig(owner = "octocat", repo = "jarvis-ai", branch = "main", hasToken = true)
+            val client = com.example.agent.GitHubSelfSyncClient("http://127.0.0.1:${server.address.port}")
+
+            val progressNotes = mutableListOf<String>()
+            val ok = client.waitForCiBuildVerification(
+                config = cfg,
+                token = "ghp_tok",
+                expectedCommitSha = "sha1",
+                maxWaitMs = 5_000L,
+                pollIntervalMs = 50L,
+                onProgress = { progressNotes.add(it) }
+            )
+            assertTrue(ok.verified)
+            assertTrue(ok.buildPassed)
+            assertTrue(ok.ciCompleted)
+            assertTrue(progressNotes.any { it.contains("in progress", ignoreCase = true) })
+
+            scenario = "failure_with_logs"
+            val failed = client.waitForCiBuildVerification(
+                config = cfg,
+                token = "ghp_tok",
+                expectedCommitSha = "sha2",
+                maxWaitMs = 5_000L,
+                pollIntervalMs = 30L
+            )
+            assertFalse(failed.verified)
+            assertFalse(failed.buildPassed)
+            assertTrue(failed.ciCompleted)
+            assertTrue("Expected job name in '${failed.statusText}'", failed.statusText.contains("build-debug"))
+            assertTrue("Expected step name in '${failed.statusText}'", failed.statusText.contains("Assemble Debug"))
+            assertTrue("Expected error line in '${failed.statusText}'", failed.statusText.contains("Unresolved reference"))
+
+            scenario = "always_in_progress"
+            val timedOut = client.waitForCiBuildVerification(
+                config = cfg,
+                token = "ghp_tok",
+                expectedCommitSha = "sha3",
+                maxWaitMs = 200L,
+                pollIntervalMs = 50L
+            )
+            assertFalse(timedOut.verified)
+            assertFalse(timedOut.ciCompleted)
+            assertFalse(timedOut.buildPassed)
+            assertTrue(timedOut.hasWorkflowRun)
+        } finally {
+            server.stop(0)
+        }
+    }
 }
 
 private fun java.io.InputStream.readExactBytes(dest: ByteArray, off: Int, len: Int): Int {

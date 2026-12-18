@@ -176,6 +176,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
     val pendingUpdateApproval by viewModel.pendingUpdateApproval.collectAsStateWithLifecycle()
     val maintenanceBackups by viewModel.maintenanceBackups.collectAsStateWithLifecycle()
     val gitHubConfig by viewModel.gitHubConfig.collectAsStateWithLifecycle()
+    val gitHubTestState by viewModel.gitHubTestState.collectAsStateWithLifecycle()
 
     LaunchedEffect(snackbarMsg) {
         val msg = snackbarMsg
@@ -615,7 +616,8 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             pendingSuggestion = pendingSuggestion,
                             backups = maintenanceBackups,
                             gitHubConfig = gitHubConfig,
-                            onRequestSelfUpdate = { desc -> viewModel.requestSelfUpdate(desc) },
+                            gitHubTestState = gitHubTestState,
+                            onRequestSelfUpdate = { desc -> viewModel.executeSelfUpdateDirectly(desc) },
                             onCheckFeatureSuggestion = { viewModel.checkFeatureSuggestionNow() },
                             onAcceptSuggestion = { viewModel.acceptPendingSuggestion() },
                             onDeclineSuggestion = { viewModel.declinePendingSuggestion() },
@@ -624,8 +626,11 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             onDismissProblem = { viewModel.declineProblemFix() },
                             onCreateManualBackup = { viewModel.createManualBackup() },
                             onRestoreBackup = { bk -> viewModel.restoreBackupRecord(bk) },
-                            onSaveGitHubConfig = { owner, repo, branch, token ->
-                                viewModel.saveGitHubConfig(owner, repo, branch, token)
+                            onSaveGitHubRepoAndToken = { repoFullName, token ->
+                                viewModel.saveGitHubRepoAndToken(repoFullName, token)
+                            },
+                            onTestGitHubConnection = { repoFullName, token ->
+                                viewModel.testGitHubConnection(repoFullName, token)
                             },
                             onClearGitHubConfig = { viewModel.clearGitHubConfig() }
                         )
@@ -677,6 +682,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             onToggleContinuousVoice = { viewModel.setContinuousVoiceMode(it) },
                             onToggleLiveVoice = { viewModel.setLiveVoiceMode(it) },
                             onSpeechRateChange = { viewModel.setSpeechRate(it) },
+                            onVoiceSensitivityChange = { viewModel.setVoiceSensitivity(it) },
                             onToggleAskOnline = { viewModel.setAskBeforeOnlineSearch(it) },
                             onToggleAskExternal = { viewModel.setAskBeforeExternalApp(it) },
                             onClearChatHistory = { viewModel.clearChatHistory() },

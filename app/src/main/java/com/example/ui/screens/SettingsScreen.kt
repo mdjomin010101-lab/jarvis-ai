@@ -74,6 +74,7 @@ fun SettingsScreen(
     onToggleContinuousVoice: (Boolean) -> Unit,
     onToggleLiveVoice: (Boolean) -> Unit,
     onSpeechRateChange: (Float) -> Unit,
+    onVoiceSensitivityChange: (Float) -> Unit = {},
     onToggleAskOnline: (Boolean) -> Unit,
     onToggleAskExternal: (Boolean) -> Unit,
     onClearChatHistory: () -> Unit,
@@ -427,6 +428,26 @@ fun SettingsScreen(
                             value = settings.speechRate,
                             onValueChange = onSpeechRateChange,
                             valueRange = 0.6f..1.5f
+                        )
+                    }
+
+                    Column {
+                        val sensPercent = (settings.voiceSensitivity * 100f).roundToInt()
+                        val sensLabel = when {
+                            settings.voiceSensitivity >= 0.8f -> "Very High — hears whispers"
+                            settings.voiceSensitivity >= 0.6f -> "High — soft speech"
+                            settings.voiceSensitivity >= 0.4f -> "Balanced"
+                            else -> "Standard"
+                        }
+                        Text(
+                            text = "মাইক্রোফোন সেন্সিটিভিটি / Voice Sensitivity: $sensPercent% ($sensLabel)",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Slider(
+                            value = settings.voiceSensitivity,
+                            onValueChange = onVoiceSensitivityChange,
+                            valueRange = 0.1f..1.0f,
+                            modifier = Modifier.testTag("voice_sensitivity_slider")
                         )
                     }
 

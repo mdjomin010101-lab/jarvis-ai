@@ -11,6 +11,7 @@ data class UserSettings(
     val continuousVoiceMode: Boolean = true,
     val liveVoiceMode: Boolean = true,
     val speechRate: Float = 1.0f,
+    val voiceSensitivity: Float = 0.75f,
     val askBeforeOnlineSearch: Boolean = true,
     val askBeforeExternalApp: Boolean = true,
     val verifiedModelId: String = "",
@@ -32,6 +33,7 @@ class AppPreferences(context: Context) {
         continuousVoiceMode = prefs.getBoolean(KEY_CONTINUOUS_VOICE, true),
         liveVoiceMode = true,
         speechRate = prefs.getFloat(KEY_SPEECH_RATE, 1.0f),
+        voiceSensitivity = prefs.getFloat(KEY_VOICE_SENSITIVITY, 0.75f).coerceIn(0.1f, 1.0f),
         askBeforeOnlineSearch = prefs.getBoolean(KEY_ASK_ONLINE, true),
         askBeforeExternalApp = prefs.getBoolean(KEY_ASK_EXTERNAL, true),
         verifiedModelId = prefs.getString(KEY_VERIFIED_MODEL, "").orEmpty(),
@@ -65,6 +67,12 @@ class AppPreferences(context: Context) {
         val clamped = rate.coerceIn(0.6f, 1.6f)
         prefs.edit().putFloat(KEY_SPEECH_RATE, clamped).apply()
         _settings.value = _settings.value.copy(speechRate = clamped)
+    }
+
+    fun setVoiceSensitivity(sensitivity: Float) {
+        val clamped = sensitivity.coerceIn(0.1f, 1.0f)
+        prefs.edit().putFloat(KEY_VOICE_SENSITIVITY, clamped).apply()
+        _settings.value = _settings.value.copy(voiceSensitivity = clamped)
     }
 
     fun setAskBeforeOnlineSearch(enabled: Boolean) {
@@ -108,6 +116,7 @@ class AppPreferences(context: Context) {
         private const val KEY_CONTINUOUS_VOICE = "continuous_voice"
         private const val KEY_LIVE_VOICE_MODE = "live_voice_mode"
         private const val KEY_SPEECH_RATE = "speech_rate"
+        private const val KEY_VOICE_SENSITIVITY = "voice_sensitivity"
         private const val KEY_ASK_ONLINE = "ask_online"
         private const val KEY_ASK_EXTERNAL = "ask_external"
         private const val KEY_VERIFIED_MODEL = "verified_model_id"

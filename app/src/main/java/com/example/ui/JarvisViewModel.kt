@@ -103,6 +103,13 @@ sealed interface ApiKeyVerificationState {
     data class Error(val message: String) : ApiKeyVerificationState
 }
 
+sealed interface GitHubTestState {
+    data object Idle : GitHubTestState
+    data object Testing : GitHubTestState
+    data class Success(val message: String) : GitHubTestState
+    data class Error(val message: String) : GitHubTestState
+}
+
 sealed interface GitHubApkUiState {
     data object Hidden : GitHubApkUiState
     data object Checking : GitHubApkUiState
@@ -191,6 +198,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val pendingUpdateApproval: StateFlow<PendingUpdateRequest?> = selfMaintenance.pendingUpdateApproval
     val maintenanceBackups: StateFlow<List<BackupRecord>> = selfMaintenance.backups
     val gitHubConfig: StateFlow<GitHubRepoConfig> = gitHubStore.config
+
+    private val _gitHubTestState = MutableStateFlow<GitHubTestState>(GitHubTestState.Idle)
+    val gitHubTestState: StateFlow<GitHubTestState> = _gitHubTestState.asStateFlow()
 
     private val _gitHubApkUiState = MutableStateFlow<GitHubApkUiState>(GitHubApkUiState.Hidden)
     val gitHubApkUiState: StateFlow<GitHubApkUiState> = _gitHubApkUiState.asStateFlow()
@@ -324,6 +334,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         ttsManager.setSpeechRate(preferences.settings.value.speechRate)
+        voiceInputManager.setSensitivity(preferences.settings.value.voiceSensitivity)
         ttsManager.externalAudioSuppressor = { isLiveChatActive() }
         ttsManager.setOnQueueIdleListener {
             viewModelScope.launch {
@@ -1474,11 +1485,33 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
             JarvisModelTools.TOOL_SELF_UPDATE_APP -> {
                 val featureRequest = args.optString("feature_request", "").trim()
+                val explicitlyRequested = args.optBoolean("user_explicitly_requested", false)
                 if (featureRequest.isBlank()) {
                     JSONObject()
                         .put("ok", false)
                         .put("verified", false)
                         .put("error", "I could not add this: no feature description was provided.")
+                } else if (explicitlyRequested) {
+                    val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
+                        updateDescription = featureRequest,
+                        correctionEngine = selfCorrectionEngine
+                    )
+                    handleSelfUpdateOutcome(outcome)
+                    val finished = outcome.finalValue
+                    if (outcome.recovered && finished != null) {
+                        JSONObject()
+                            .put("ok", true)
+                            .put("verified", true)
+                            .put("targetFile", finished.targetFile)
+                            .put("summary", finished.simpleSummary)
+                            .put("buildUrl", finished.linkUrl)
+                            .put("message", "${finished.message}\n${finished.simpleSummary}")
+                    } else {
+                        JSONObject()
+                            .put("ok", false)
+                            .put("verified", false)
+                            .put("error", outcome.spokenMessage.ifBlank { outcome.lastError })
+                    }
                 } else {
                     requestSelfUpdate(featureRequest)
                     JSONObject()
@@ -2347,6 +2380,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         preferences.setSpeechRate(rate)
         ttsManager.setSpeechRate(rate)
     }
+    fun setVoiceSensitivity(sensitivity: Float) {
+        preferences.setVoiceSensitivity(sensitivity)
+        voiceInputManager.setSensitivity(sensitivity)
+    }
     fun setAskBeforeOnlineSearch(enabled: Boolean) = preferences.setAskBeforeOnlineSearch(enabled)
     fun setAskBeforeExternalApp(enabled: Boolean) = preferences.setAskBeforeExternalApp(enabled)
 
@@ -2519,7 +2556,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 viewModelScope.launch { buildWebProjectInternal(trimmed, saveUserMessage = false) }
             }
             isSelfUpdateIntent(lower) -> {
-                requestSelfUpdate(trimmed)
+                executeSelfUpdateDirectly(trimmed)
             }
             isSuggestionCheckIntent(lower) -> {
                 checkFeatureSuggestionNow()
@@ -2708,6 +2745,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             Regex("""\badd\b.+\bto (the |my |your )?(app|jarvis)\b""").containsMatchIn(lower)
         return hasAddFeaturePattern ||
             lower.contains("update yourself") ||
+            lower.contains("update jarvis") ||
+            lower.contains("upgrade yourself") ||
+            lower.contains("upgrade jarvis") ||
+            lower.contains("improve yourself") ||
+            lower.contains("edit your code") ||
+            lower.contains("change your code") ||
+            lower.contains("modify yourself") ||
+            lower.contains("self-update") ||
+            lower.contains("self update") ||
             lower.contains("update your app") ||
             lower.contains("update the app") ||
             lower.contains("update app") ||
@@ -2718,6 +2764,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             lower.contains("add new feature") ||
             lower.contains("add a feature") ||
             lower.contains("নিজেকে আপডেট") ||
+            lower.contains("নিজেকে আপগ্রেড") ||
             lower.contains("নতুন ফিচার যোগ") ||
             lower.contains("নতুন ফাংশন যোগ") ||
             lower.contains("ফিচার অ্যাড") ||
@@ -2811,12 +2858,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return true
         }
 
-        // 2. Rule 7 & Rule 10: Self-update (backup + permission gate -> never auto-install)
+        // 2. Self-update requested by owner -> execute backup, code edit, commit/push & CI build wait end-to-end
         if (isSelfUpdateIntent(lower)) {
             viewModelScope.launch {
                 memoryNotesManager.appendOwnerInstruction(trimmed)
                 repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed))
-                requestSelfUpdate(trimmed)
+                executeSelfUpdateDirectly(trimmed)
             }
             return true
         }
@@ -3559,6 +3606,28 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     // ---- Rule 7-10 Self-Updating, Feature Suggestions & Problem Fixing ----
 
+    fun executeSelfUpdateDirectly(description: String) {
+        val clean = description.trim()
+        if (clean.isBlank()) return
+        if (maintenanceStatus.value is MaintenanceStatus.Working) {
+            val busyMsg = "A self-update is already in progress. Please wait for the current build to finish."
+            _snackbarMessage.value = busyMsg
+            postAssistantSystemNote(busyMsg, speak = false)
+            return
+        }
+        postAssistantSystemNote(
+            "Starting full self-update for \"$clean\": taking backup, updating code, pushing to GitHub, and waiting for the build to complete...",
+            speak = false
+        )
+        viewModelScope.launch {
+            val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
+                updateDescription = clean,
+                correctionEngine = selfCorrectionEngine
+            )
+            handleSelfUpdateOutcome(outcome)
+        }
+    }
+
     fun requestSelfUpdate(description: String) {
         val clean = description.trim()
         if (clean.isBlank()) return
@@ -3799,17 +3868,98 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun saveGitHubRepoAndToken(repoFullName: String, token: String) {
+        gitHubStore.saveRepoAndToken(repoFullName, token).onSuccess { cfg ->
+            val savedMsg = "Saved ${cfg.repoFullName} (branch: ${cfg.branch}) using encrypted storage."
+            _gitHubTestState.value = GitHubTestState.Success(savedMsg)
+            _snackbarMessage.value = savedMsg
+            // Silently align default branch with GitHub repo if network/token is available
+            val storedToken = gitHubStore.getTokenResult().getOrNull()
+            if (!storedToken.isNullOrBlank()) {
+                viewModelScope.launch {
+                    gitHubSyncClient.inspectRepository(cfg, storedToken).onSuccess { meta ->
+                        if (meta.defaultBranch.isNotBlank() && meta.defaultBranch != cfg.branch) {
+                            gitHubStore.updateBranch(meta.defaultBranch)
+                        }
+                    }
+                }
+            }
+        }.onFailure { err ->
+            val msg = err.message ?: "Could not save GitHub repository and token."
+            _gitHubTestState.value = GitHubTestState.Error(msg)
+            _snackbarMessage.value = msg
+        }
+    }
+
+    fun testGitHubConnection(repoFullNameInput: String, tokenInput: String) {
+        val savedConfig = gitHubStore.config.value
+        val parsed = if (repoFullNameInput.isNotBlank()) {
+            GitHubCredentialStore.parseOwnerAndRepo(repoFullNameInput)
+        } else if (savedConfig.hasRepoTarget) {
+            savedConfig.owner to savedConfig.repo
+        } else {
+            null
+        }
+
+        if (parsed == null) {
+            val err = "Enter a valid repository in the format username/repo."
+            _gitHubTestState.value = GitHubTestState.Error(err)
+            _snackbarMessage.value = err
+            return
+        }
+
+        val tokenToUse = tokenInput.trim().ifBlank {
+            gitHubStore.getTokenResult().getOrNull().orEmpty()
+        }
+        if (tokenToUse.isBlank()) {
+            val err = "Enter your GitHub personal access token (or save one first)."
+            _gitHubTestState.value = GitHubTestState.Error(err)
+            _snackbarMessage.value = err
+            return
+        }
+
+        _gitHubTestState.value = GitHubTestState.Testing
+        viewModelScope.launch {
+            val branchHint = savedConfig.branch.ifBlank { "main" }
+            val result = gitHubSyncClient.testWriteAccess(
+                owner = parsed.first,
+                repo = parsed.second,
+                branch = branchHint,
+                token = tokenToUse
+            )
+            if (result.success) {
+                if (savedConfig.owner.equals(parsed.first, ignoreCase = true) &&
+                    savedConfig.repo.equals(parsed.second, ignoreCase = true) &&
+                    result.defaultBranch.isNotBlank() &&
+                    result.defaultBranch != savedConfig.branch
+                ) {
+                    gitHubStore.updateBranch(result.defaultBranch)
+                }
+                _gitHubTestState.value = GitHubTestState.Success(result.message)
+                _snackbarMessage.value = result.message
+            } else {
+                _gitHubTestState.value = GitHubTestState.Error(result.message)
+                _snackbarMessage.value = result.message
+            }
+        }
+    }
+
     fun saveGitHubConfig(owner: String, repo: String, branch: String, token: String) {
         gitHubStore.saveConfig(owner, repo, branch, token).onSuccess { cfg ->
-            _snackbarMessage.value = "GitHub সেভ হয়েছে: ${cfg.owner}/${cfg.repo} (${cfg.branch})"
+            val msg = "Saved ${cfg.owner}/${cfg.repo} (${cfg.branch}) securely."
+            _gitHubTestState.value = GitHubTestState.Success(msg)
+            _snackbarMessage.value = msg
         }.onFailure { err ->
-            _snackbarMessage.value = err.message ?: "GitHub তথ্য সংরক্ষণ করা যায়নি।"
+            val msg = err.message ?: "Could not save GitHub repository and token."
+            _gitHubTestState.value = GitHubTestState.Error(msg)
+            _snackbarMessage.value = msg
         }
     }
 
     fun clearGitHubConfig() {
         gitHubStore.clearConfig()
-        _snackbarMessage.value = "GitHub তথ্য মুছে ফেলা হয়েছে।"
+        _gitHubTestState.value = GitHubTestState.Idle
+        _snackbarMessage.value = "GitHub repository and token cleared."
     }
 
     fun openGitHubLatestApk(onOpenUrl: (String) -> Unit) {

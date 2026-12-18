@@ -960,13 +960,18 @@ class GeminiLiveVoiceManager(
             setupObj.put("tools", JarvisModelTools.buildGeminiToolsArray())
             setupObj.put("inputAudioTranscription", JSONObject())
             setupObj.put("outputAudioTranscription", JSONObject())
+            val endSensitivity = if (preferences.settings.value.voiceSensitivity >= 0.5f) {
+                "END_SENSITIVITY_LOW"
+            } else {
+                "END_SENSITIVITY_HIGH"
+            }
             setupObj.put(
                 "realtimeInputConfig",
                 JSONObject().put(
                     "automaticActivityDetection",
                     JSONObject()
                         .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                        .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        .put("endOfSpeechSensitivity", endSensitivity)
                         .put("prefixPaddingMs", 80)
                         .put("silenceDurationMs", 150)
                 )
@@ -1194,12 +1199,15 @@ class GeminiLiveVoiceManager(
         }
         aecActive.set(hasAec)
 
-        runCatching {
-            if (NoiseSuppressor.isAvailable()) {
-                val ns = NoiseSuppressor.create(recorder.audioSessionId)
-                if (ns != null) {
-                    ns.enabled = true
-                    noiseSuppressor = ns
+        // Skip aggressive hardware NoiseSuppressor at higher sensitivities so soft speech is preserved
+        if (preferences.settings.value.voiceSensitivity < 0.65f) {
+            runCatching {
+                if (NoiseSuppressor.isAvailable()) {
+                    val ns = NoiseSuppressor.create(recorder.audioSessionId)
+                    if (ns != null) {
+                        ns.enabled = true
+                        noiseSuppressor = ns
+                    }
                 }
             }
         }
@@ -1236,7 +1244,9 @@ class GeminiLiveVoiceManager(
                     continue
                 }
 
-                val pcmSlice = buffer.copyOf(bytesRead)
+                val currentSensitivity = preferences.settings.value.voiceSensitivity.coerceIn(0.1f, 1.0f)
+                val rawSlice = buffer.copyOf(bytesRead)
+                val pcmSlice = applyMicSensitivityGain(rawSlice, currentSensitivity)
                 val rmsLevel = computeRmsLevel(pcmSlice)
                 val now = System.currentTimeMillis()
                 if (now - lastUiMeterAt >= 90L &&
@@ -1406,8 +1416,8 @@ class GeminiLiveVoiceManager(
         }
         if (samples == 0) return 0f
         val rms = kotlin.math.sqrt(sumSq / samples).coerceAtLeast(1.0)
-        val db = (20.0 * log10(rms / 32768.0)).toFloat() // typically -60..0 dBFS
-        return ((db + 55f) / 4.5f).coerceIn(0f, 12f)
+        val db = (20.0 * log10(rms / 32768.0)).toFloat() // typically -68..0 dBFS
+        return ((db + 68f) / 4.8f).coerceIn(0f, 12f)
     }
 
     companion object {
@@ -1416,5 +1426,37 @@ class GeminiLiveVoiceManager(
         private const val INPUT_FRAME_BYTES = 640 // 20 ms @ 16kHz 16-bit mono for lowest streaming latency
         private const val OUTPUT_STREAM_SLICE_BYTES = 1920 // 40 ms @ 24kHz 16-bit mono incremental AudioTrack writes
         private const val MAX_PRECONNECT_FRAMES = 60 // ~1.2 seconds pre-connect audio buffer
+
+        /**
+         * Amplifies soft PCM16 speech according to `sensitivity` (0.1f..1.0f -> 1.0x..4.5x gain)
+         * with a smooth soft-clipper above 26,000 so loud peaks do not distort harshly.
+         */
+        fun applyMicSensitivityGain(pcmBytes: ByteArray, sensitivity: Float): ByteArray {
+            val clamped = sensitivity.coerceIn(0.1f, 1.0f)
+            val gain = 1.0f + ((clamped - 0.1f) / 0.9f) * 3.5f
+            if (gain <= 1.02f || pcmBytes.size < 2) return pcmBytes
+
+            val out = ByteArray(pcmBytes.size)
+            var i = 0
+            while (i + 1 < pcmBytes.size) {
+                val lo = pcmBytes[i].toInt() and 0xFF
+                val hi = pcmBytes[i + 1].toInt()
+                val rawSample = ((hi shl 8) or lo).toShort().toFloat()
+                val boosted = rawSample * gain
+                val limited = when {
+                    boosted > 26_000f -> (26_000f + (boosted - 26_000f) / (1f + (boosted - 26_000f) / 6_767f)).coerceAtMost(32_767f)
+                    boosted < -26_000f -> (-26_000f + (boosted + 26_000f) / (1f + (-26_000f - boosted) / 6_767f)).coerceAtLeast(-32_768f)
+                    else -> boosted
+                }
+                val s = limited.toInt()
+                out[i] = (s and 0xFF).toByte()
+                out[i + 1] = ((s shr 8) and 0xFF).toByte()
+                i += 2
+            }
+            if (i < pcmBytes.size) {
+                out[i] = pcmBytes[i]
+            }
+            return out
+        }
     }
 }

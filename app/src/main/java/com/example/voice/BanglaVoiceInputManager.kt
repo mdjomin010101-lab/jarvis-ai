@@ -38,16 +38,26 @@ class BanglaVoiceInputManager(private val context: Context) {
     private var consecutiveNetworkErrors = 0
     private var onResultCallback: ((String) -> Unit)? = null
     private var onPartialResultCallback: ((String) -> Unit)? = null
+    @Volatile
+    private var voiceSensitivity: Float = 0.75f
 
-    private val preparedIntent: Intent by lazy {
-        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    fun setSensitivity(sensitivity: Float) {
+        voiceSensitivity = sensitivity.coerceIn(0.1f, 1.0f)
+    }
+
+    private fun buildRecognitionIntent(): Intent {
+        val sens = voiceSensitivity.coerceIn(0.1f, 1.0f)
+        val completeSilenceMs = 1100L + (sens * 800L).toLong()
+        val possibleSilenceMs = 700L + (sens * 500L).toLong()
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possibleSilenceMs)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "বাংলায় বলুন...")
         }
     }
@@ -171,7 +181,7 @@ class BanglaVoiceInputManager(private val context: Context) {
                 isContinuous = continuousMode
             )
             isListeningEngineActive = true
-            recognizer.startListening(preparedIntent)
+            recognizer.startListening(buildRecognitionIntent())
         } catch (e: Exception) {
             // Recreate recognizer if the bound service became stale
             recreateRecognizer()
@@ -236,7 +246,11 @@ class BanglaVoiceInputManager(private val context: Context) {
             override fun onRmsChanged(rmsdB: Float) {
                 val current = _state.value
                 if (current is VoiceInputState.Listening) {
-                    _state.value = current.copy(rmsDb = rmsdB.coerceIn(0f, 12f))
+                    val sens = voiceSensitivity.coerceIn(0.1f, 1.0f)
+                    val floorBoost = 1.2f + (sens * 2.2f)
+                    val gainScale = 0.85f + (sens * 0.65f)
+                    val adjusted = ((rmsdB + floorBoost) * gainScale).coerceIn(0f, 12f)
+                    _state.value = current.copy(rmsDb = adjusted)
                 }
             }
 
