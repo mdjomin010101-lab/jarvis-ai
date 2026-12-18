@@ -1417,6 +1417,26 @@ class SelfMaintenanceEngine(
         }
     }
 
+    suspend fun executeVerifiedSelfUpdateNow(description: String): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = secureKeyStore.getApiKeyResult().getOrNull()
+            ?: return@withContext Result.failure(Exception("Gemini API key missing for self-update verification"))
+        val target = localWorkspaceDir?.let { LocalDirectoryCodeTarget(it) }
+            ?: GitHubCodeTarget(gitHubClient, gitHubStore.config.value, gitHubStore.getTokenResult().getOrNull() ?: "")
+        val res = performCodeEditCommitAndReadBack(
+            target = target,
+            kindLabel = "Owner Requested Self-Update",
+            finishedBanner = "Update finished.",
+            requestPrompt = description,
+            backup = createBackup("Self-Update backup"),
+            apiKey = apiKey
+        )
+        if (res.success) {
+            Result.success(res.proofSummary.ifBlank { "Self-update successfully applied and verified." })
+        } else {
+            Result.failure(Exception(res.failureReason.ifBlank { "Self-update verification failed." }))
+        }
+    }
+
     fun getLatestVerifiedAdditionsSummary(): String {
         val latest = _verifiedUpdates.value.firstOrNull()
             ?: return "কোনো ভেরিফাইড কোড আপডেট এখনো সম্পন্ন হয়নি।"
