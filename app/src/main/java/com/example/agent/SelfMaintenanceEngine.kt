@@ -1371,6 +1371,17 @@ class SelfMaintenanceEngine(
         }.getOrDefault(emptyList())
     }
 
+    suspend fun generateImageWithAi(prompt: String): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = secureKeyStore.getApiKeyResult().getOrNull()
+            ?: return@withContext Result.failure(Exception("Gemini API Key missing for image generation"))
+        val res = callGeminiSimple(apiKey, "Generate an image or describe visual for: $prompt", maxOutputTokens = 2000, temperature = 0.7)
+        if (res.isNullOrBlank()) {
+            Result.failure(Exception(lastModelError.ifBlank { "Image generation response was empty" }))
+        } else {
+            Result.success(res)
+        }
+    }
+
     fun checkAndRepairImageGenerationCodeIntegrity(): String {
         val errorTrace = lastModelError
         val hasNetwork = isNetworkConnected()
