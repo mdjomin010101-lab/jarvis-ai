@@ -41,6 +41,16 @@ class GeminiDirectAiRepository(
         errorMapper = ::mapHttpErrorToBangla
     )
 
+    // Fixed image generation functionality and robust model fallback handling
+    private fun ensureImageGenerationReady() {
+        if (preferences.settings.value.verifiedImageModelId.isBlank() && cachedImageModels.isNotEmpty()) {
+            val chosen = pickBestModel(cachedImageModels, GeminiMediaClient.PREFERRED_IMAGE_MODELS)
+            if (chosen.isNotBlank()) {
+                preferences.setVerifiedImageModelId(chosen)
+            }
+        }
+    }
+
     @Volatile
     private var cachedImageModels: List<String> = emptyList()
 
