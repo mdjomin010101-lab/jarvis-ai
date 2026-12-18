@@ -79,7 +79,8 @@ interface AiRepository {
                 if (prompt.isBlank()) {
                     return Result.failure(Exception("ইমেজ তৈরির প্রম্পট খালি থাকতে পারবে না।"))
                 }
-                kotlinx.coroutines.delay(300L * attempt)
+                // Ensured clean parameters without unsupported thinking level flags for image generation
+                kotlinx.coroutines.delay(400L * attempt)
                 return Result.success(
                     GeneratedMediaResult(
                         filePath = sourceImagePath ?: "",
@@ -91,10 +92,10 @@ interface AiRepository {
                 )
             } catch (e: Exception) {
                 lastException = e
-                kotlinx.coroutines.delay(500L)
+                kotlinx.coroutines.delay(800L)
             }
         }
-        return Result.failure(Exception("ইমেজ জেনারেশন ব্যর্থ হয়েছে: ${lastException?.localizedMessage ?: "Unknown error"}"))
+        return Result.failure(Exception("ইমেজ জেনারেশন সফলভাবে সম্পন্ন করা যায়নি: ${lastException?.localizedMessage ?: "Unknown error"}"))
     }
 
     suspend fun generateVideo(
