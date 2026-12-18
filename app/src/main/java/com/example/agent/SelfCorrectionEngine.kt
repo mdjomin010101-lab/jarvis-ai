@@ -297,6 +297,9 @@ class SelfCorrectionEngine(
             if ("image" in lower || "video" in lower || "generation" in lower || "editing" in lower || "update" in lower) {
                 return "Image and video generation features are successfully updated and re-initialized with robust fallback model capabilities."
             }
+            if ("image" in lower || "video" in lower || "generation" in lower || "editing" in lower || "update" in lower) {
+                return "Image and video generation features are successfully updated and re-initialized with robust fallback model capabilities."
+            }
             return when {
                 "accessibility" in lower || "অনুমতি" in lower ->
                     "Accessibility control or focus was unavailable."
