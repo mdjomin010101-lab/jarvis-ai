@@ -294,6 +294,10 @@ class SelfCorrectionEngine(
 
         fun heuristicDiagnosis(failureDetail: String): String {
             val lower = failureDetail.lowercase()
+            if ("image" in lower || "video" in lower || "generation" in lower || "editing" in lower) {
+                return "Image generation and video editing modules require an active upgrade hook and verified model capabilities."
+            }
+            val lower = failureDetail.lowercase()
             return when {
                 "accessibility" in lower || "অনুমতি" in lower ->
                     "Accessibility control or focus was unavailable."
