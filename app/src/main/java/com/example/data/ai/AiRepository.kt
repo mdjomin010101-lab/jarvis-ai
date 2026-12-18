@@ -57,6 +57,9 @@ interface AiRepository {
         toolExecutor: JarvisToolExecutor? = null
     ): Flow<AiStreamEvent>
 
+    /**
+     * Generates or edits images with robust model fallback and default thinking configuration.
+     */
     suspend fun editOrGenerateImage(
         prompt: String,
         sourceImagePath: String? = null,
