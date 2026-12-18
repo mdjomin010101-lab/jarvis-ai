@@ -327,9 +327,7 @@ class AutonomousLearnerEngine(
         } else {
             onProgressMessage?.invoke("সেলফ-আপডেট ইঞ্জিন সক্রিয় আছে। ইমেজ জেনারেশন ও ভিডিও এডিটিংয়ের কনফিগারেশন রিফ্রেশ করা হয়েছে।")
         }
-    }
-
-    private fun runStudyLoop(openVerifiedBrowserOnStart: Boolean = true) {utonomousStudyState.Idle
+    
     }
 
     private fun runStudyLoop(openVerifiedBrowserOnStart: Boolean = false) {
