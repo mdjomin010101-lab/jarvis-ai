@@ -26,13 +26,20 @@ import java.util.concurrent.TimeUnit
 class GeminiDirectAiRepository(
     private val secureKeyStore: SecureKeyStore,
     private val preferences: AppPreferences,
-    outputMediaDir: File? = null
+    outputMediaDir: File? = null,
+    private val baseApiUrl: String = "https://generativelanguage.googleapis.com"
 ) : AiRepository {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
+        .build()
+
+    private val fastVoiceClient = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
         .build()
 
     private val mediaClient = GeminiMediaClient(
@@ -282,6 +289,72 @@ class GeminiDirectAiRepository(
         }
     }.flowOn(Dispatchers.IO)
 
+    override fun prewarmVoiceConnection() {
+        runCatching {
+            val host = java.net.URI(baseApiUrl).host ?: return
+            java.net.InetAddress.getByName(host)
+        }
+    }
+
+    override fun streamFastVoiceReply(
+        userQuery: String,
+        recentHistory: List<ChatMessageEntity>,
+        activeBackgroundTasks: List<String>,
+        memoryHint: String
+    ): Flow<AiStreamEvent> = flow {
+        val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
+            emit(AiStreamEvent.Error(err.message ?: "Settings-এ API Key দিন।"))
+            return@flow
+        }
+
+        val candidates = selectFastestVoiceModels(preferences.settings.value.verifiedModelId)
+        val fastPayload = buildFastVoiceRequestJson(
+            userQuery = userQuery,
+            recentHistory = recentHistory,
+            activeBackgroundTasks = activeBackgroundTasks,
+            memoryHint = memoryHint
+        )
+
+        var lastError = "Gemini থেকে উত্তর পাওয়া যায়নি।"
+        for ((index, modelId) in candidates.withIndex()) {
+            val attemptResult = streamSingleModelTurn(
+                apiKey = apiKey,
+                modelId = modelId,
+                payload = fastPayload,
+                priorAccumulatedText = "",
+                onDelta = { delta, accumulated ->
+                    emit(AiStreamEvent.TextDelta(delta, accumulated))
+                },
+                httpClientOverride = fastVoiceClient
+            )
+            if (attemptResult.isSuccess) {
+                val raw = attemptResult.getOrThrow().text.trim()
+                val (cleanBangla, code) = splitBanglaAndCode(raw)
+                emit(
+                    AiStreamEvent.Completed(
+                        AiReply(
+                            banglaText = cleanBangla,
+                            kotlinCode = code,
+                            usedNotes = emptyList(),
+                            modelUsed = modelId
+                        )
+                    )
+                )
+                return@flow
+            }
+            val err = attemptResult.exceptionOrNull()
+            if (err is NonRetryableGeminiException) {
+                emit(AiStreamEvent.Error(err.userBanglaMessage))
+                return@flow
+            }
+            lastError = err?.message ?: lastError
+            if (index == candidates.lastIndex) {
+                emit(AiStreamEvent.Error(lastError))
+                return@flow
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
     override suspend fun editOrGenerateImage(
         prompt: String,
         sourceImagePath: String?,
@@ -293,13 +366,205 @@ class GeminiDirectAiRepository(
         if (cachedImageModels.isEmpty() && preferences.settings.value.verifiedImageModelId.isBlank()) {
             verifyApiKeyAndDiscoverModels()
         }
-        return mediaClient.editOrGenerateImage(
+        val primaryAttempt = mediaClient.editOrGenerateImage(
             apiKey = apiKey,
             prompt = prompt,
             sourceImagePath = sourceImagePath,
             sourceMimeType = sourceMimeType,
             discoveredImageModels = cachedImageModels
         )
+        if (primaryAttempt.isSuccess) return primaryAttempt
+
+        val errMsg = primaryAttempt.exceptionOrNull()?.message.orEmpty()
+        val isAuthOrNetwork = errMsg.contains("HTTP 401") ||
+            errMsg.contains("HTTP 403") ||
+            errMsg.contains("ইন্টারনেট")
+        if (!isAuthOrNetwork && diagnoseAndFixImageModel().isSuccess) {
+            return mediaClient.editOrGenerateImage(
+                apiKey = apiKey,
+                prompt = prompt,
+                sourceImagePath = sourceImagePath,
+                sourceMimeType = sourceMimeType,
+                discoveredImageModels = cachedImageModels
+            )
+        }
+        return primaryAttempt
+    }
+
+    override suspend fun verifyImageGenerationCapabilities(): Result<ImageCapabilityReport> =
+        withContext(Dispatchers.IO) {
+            val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
+                return@withContext Result.failure(err)
+            }
+            if (cachedImageModels.isEmpty()) {
+                verifyApiKeyAndDiscoverModels()
+            }
+            val candidates = (
+                listOf(preferences.settings.value.verifiedImageModelId) +
+                    cachedImageModels +
+                    GeminiMediaClient.PREFERRED_IMAGE_MODELS
+                ).filter { it.isNotBlank() }.distinct()
+
+            val verifiedAvailable = mutableListOf<String>()
+            var lastProbeErr = ""
+            for (modelId in candidates) {
+                val probe = probeGeminiModelMetadata(apiKey, modelId)
+                if (probe.isSuccess) {
+                    val supportsGen = probe.getOrDefault(false)
+                    if (supportsGen) {
+                        verifiedAvailable.add(modelId)
+                    }
+                } else {
+                    lastProbeErr = probe.exceptionOrNull()?.message.orEmpty()
+                }
+            }
+
+            val active = verifiedAvailable.firstOrNull()
+            if (active != null) {
+                if (preferences.settings.value.verifiedImageModelId != active) {
+                    preferences.setVerifiedImageModelId(active)
+                }
+                cachedImageModels = (verifiedAvailable + cachedImageModels).distinct()
+                Result.success(
+                    ImageCapabilityReport(
+                        isSupported = true,
+                        activeModelId = active,
+                        availableImageModels = verifiedAvailable,
+                        message = "Image generation ready (active model: $active)."
+                    )
+                )
+            } else {
+                Result.success(
+                    ImageCapabilityReport(
+                        isSupported = false,
+                        activeModelId = null,
+                        availableImageModels = emptyList(),
+                        message = lastProbeErr.ifBlank {
+                            "No accessible Gemini image generation model was found for this API key."
+                        }
+                    )
+                )
+            }
+        }
+
+    override suspend fun diagnoseAndFixImageModel(): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
+            return@withContext Result.failure(err)
+        }
+        val previousImageModel = preferences.settings.value.verifiedImageModelId
+        if (previousImageModel.isNotBlank()) {
+            preferences.setVerifiedImageModelId("")
+        }
+
+        val discovery = verifyApiKeyAndDiscoverModels()
+        val discoveredModels = discovery.getOrNull()?.availableImageModels ?: cachedImageModels
+        val candidates = (discoveredModels + GeminiMediaClient.PREFERRED_IMAGE_MODELS)
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        var lastError = discovery.exceptionOrNull()?.message ?: "No image model responded."
+        for (modelId in candidates) {
+            val probe = probeGeminiModelMetadata(apiKey, modelId)
+            if (probe.isSuccess && probe.getOrDefault(false)) {
+                preferences.setVerifiedImageModelId(modelId)
+                cachedImageModels = (listOf(modelId) + discoveredModels).distinct()
+                val note = if (previousImageModel.isNotBlank() && previousImageModel != modelId) {
+                    "Replaced image model '$previousImageModel' with '$modelId'."
+                } else {
+                    "Verified image generation model: $modelId."
+                }
+                return@withContext Result.success(note)
+            } else if (probe.isFailure) {
+                lastError = probe.exceptionOrNull()?.message ?: lastError
+            }
+        }
+        Result.failure(IOException("Could not repair image model: $lastError"))
+    }
+
+    override suspend fun autoDiagnoseAndRepairAiSystem(): Result<AiSystemDiagnosticReport> =
+        withContext(Dispatchers.IO) {
+            val apiKey = secureKeyStore.getApiKeyResult().getOrElse { err ->
+                return@withContext Result.failure(err)
+            }
+
+            val repaired = mutableListOf<String>()
+            val previousTextModel = preferences.settings.value.verifiedModelId
+            val discovery = verifyApiKeyAndDiscoverModels().getOrElse { err ->
+                return@withContext Result.failure(err)
+            }
+
+            val currentText = preferences.settings.value.verifiedModelId
+            if (previousTextModel != currentText && currentText.isNotBlank()) {
+                repaired.add("Updated active chat model to $currentText")
+            }
+
+            // Ensure current text model is reachable without unsupported thinkingConfig
+            if (currentText.isNotBlank() && probeGeminiModelMetadata(apiKey, currentText).isFailure) {
+                val fallback = discovery.availableFreeModels.firstOrNull {
+                    it != currentText && probeGeminiModelMetadata(apiKey, it).getOrDefault(false)
+                }
+                if (fallback != null) {
+                    preferences.setVerifiedModelId(fallback)
+                    repaired.add("Switched unreachable text model '$currentText' to '$fallback'")
+                }
+            }
+
+            val imageRepair = diagnoseAndFixImageModel()
+            if (imageRepair.isSuccess) {
+                repaired.add(imageRepair.getOrThrow())
+            }
+
+            val finalText = preferences.settings.value.verifiedModelId.ifBlank { discovery.verifiedModelId }
+            val finalImage = preferences.settings.value.verifiedImageModelId.ifBlank { null }
+            val finalLive = preferences.settings.value.verifiedLiveModelId.ifBlank { null }
+            val healthy = finalText.isNotBlank() && finalImage != null
+            val summary = buildString {
+                append("Text model: $finalText")
+                append(" | Image model: ${finalImage ?: "Unavailable"}")
+                append(" | Live model: ${finalLive ?: "TTS fallback"}")
+                if (repaired.isNotEmpty()) {
+                    append(" | Actions: ${repaired.joinToString("; ")}")
+                }
+            }
+
+            Result.success(
+                AiSystemDiagnosticReport(
+                    healthy = healthy,
+                    activeTextModelId = finalText,
+                    activeImageModelId = finalImage,
+                    activeLiveModelId = finalLive,
+                    repairedItems = repaired,
+                    summary = summary
+                )
+            )
+        }
+
+    private fun probeGeminiModelMetadata(apiKey: String, modelId: String): Result<Boolean> {
+        val cleanId = modelId.trim().removePrefix("models/")
+        if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Blank model id"))
+        val req = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/$cleanId")
+            .header("x-goog-api-key", apiKey)
+            .get()
+            .build()
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IOException(mapHttpErrorToBangla(resp.code, body, cleanId))
+                }
+                val methods = JSONObject(body).optJSONArray("supportedGenerationMethods")
+                if (methods == null) return@use true
+                var supportsGenerate = false
+                for (i in 0 until methods.length()) {
+                    if (methods.optString(i) == "generateContent") {
+                        supportsGenerate = true
+                        break
+                    }
+                }
+                supportsGenerate
+            }
+        }
     }
 
     override suspend fun generateVideo(
@@ -429,15 +694,22 @@ class GeminiDirectAiRepository(
         modelId: String,
         payload: JSONObject,
         priorAccumulatedText: String,
-        onDelta: suspend (delta: String, accumulated: String) -> Unit
+        onDelta: suspend (delta: String, accumulated: String) -> Unit,
+        stripThinkingConfig: Boolean = false,
+        httpClientOverride: OkHttpClient = client
     ): Result<SingleTurnStreamResult> {
         val bodyJson = JSONObject(payload.toString()).apply {
             val genConfig = optJSONObject("generationConfig") ?: JSONObject()
-            applySafeThinkingConfig(modelId, genConfig)
+            if (stripThinkingConfig) {
+                genConfig.remove("thinkingConfig")
+            } else {
+                applySafeThinkingConfig(modelId, genConfig)
+            }
             put("generationConfig", genConfig)
         }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:streamGenerateContent?alt=sse"
+        val cleanBase = baseApiUrl.trimEnd('/')
+        val url = "$cleanBase/v1beta/models/$modelId:streamGenerateContent?alt=sse"
         val request = Request.Builder()
             .url(url)
             .header("x-goog-api-key", apiKey)
@@ -447,10 +719,23 @@ class GeminiDirectAiRepository(
             .build()
 
         return try {
-            client.newCall(request).execute().use { response ->
+            httpClientOverride.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     val errBody = response.body?.string().orEmpty()
                     val lowerErr = errBody.lowercase()
+                    if (!stripThinkingConfig && response.code == 400 &&
+                        ("thinking" in lowerErr || "thinkinglevel" in lowerErr || "thinking_level" in lowerErr)
+                    ) {
+                        return streamSingleModelTurn(
+                            apiKey = apiKey,
+                            modelId = modelId,
+                            payload = payload,
+                            priorAccumulatedText = priorAccumulatedText,
+                            onDelta = onDelta,
+                            stripThinkingConfig = true,
+                            httpClientOverride = httpClientOverride
+                        )
+                    }
                     if (response.code == 400 &&
                         payload.has("tools") &&
                         ("tool" in lowerErr || "function" in lowerErr)
@@ -534,13 +819,13 @@ class GeminiDirectAiRepository(
     private fun applySafeThinkingConfig(modelId: String, genConfig: JSONObject) {
         val lower = modelId.lowercase()
         when {
-            lower.startsWith("gemini-3") || lower.startsWith("gemini-4") -> {
+            lower.startsWith("gemini-3") -> {
                 genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
             }
             lower.startsWith("gemini-2.5") -> {
                 genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             }
-            // gemini-2.0 and others: do not attach thinkingConfig so we never trigger HTTP 400
+            // gemini-4-hydrogen, gemini-2.0, and other models: omit thinkingConfig to avoid unsupported level errors
         }
     }
 
@@ -757,6 +1042,65 @@ class GeminiDirectAiRepository(
         return root
     }
 
+    internal fun buildFastVoiceRequestJson(
+        userQuery: String,
+        recentHistory: List<ChatMessageEntity>,
+        activeBackgroundTasks: List<String>,
+        memoryHint: String
+    ): JSONObject {
+        val systemText = buildFastVoiceSystemPrompt(
+            activeBackgroundTasks = activeBackgroundTasks,
+            memoryHint = memoryHint
+        )
+        val contents = JSONArray()
+        val tail = recentHistory
+            .filter { !it.isSamplePlaceholder && it.text.isNotBlank() }
+            .dropLastWhile { it.role == "user" && it.text.trim() == userQuery.trim() }
+            .takeLast(4)
+
+        var lastRole: String? = null
+        for (msg in tail) {
+            val role = if (msg.role == "user") "user" else "model"
+            val shortText = msg.text.trim().take(220)
+            if (contents.length() == 0 && role != "user") continue
+            if (role == lastRole && contents.length() > 0) {
+                val prevParts = contents.getJSONObject(contents.length() - 1).getJSONArray("parts")
+                prevParts.getJSONObject(0).put("text", "${prevParts.getJSONObject(0).getString("text")}\n$shortText")
+            } else {
+                contents.put(
+                    JSONObject()
+                        .put("role", role)
+                        .put("parts", JSONArray().put(JSONObject().put("text", shortText)))
+                )
+                lastRole = role
+            }
+        }
+
+        if (lastRole == "user" && contents.length() > 0) {
+            val prevParts = contents.getJSONObject(contents.length() - 1).getJSONArray("parts")
+            prevParts.getJSONObject(0).put("text", "${prevParts.getJSONObject(0).getString("text")}\n${userQuery.trim()}")
+        } else {
+            contents.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", userQuery.trim())))
+            )
+        }
+
+        return JSONObject()
+            .put(
+                "system_instruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemText)))
+            )
+            .put("contents", contents)
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.4)
+                    .put("maxOutputTokens", 160)
+            )
+    }
+
     private fun mapHttpErrorToBangla(code: Int, rawBody: String, modelId: String): String {
         val apiDetail = sanitizeKeyFromMessage(
             runCatching {
@@ -828,6 +1172,14 @@ class GeminiDirectAiRepository(
             "gemini-4-hydrogen"
         )
 
+        private val FAST_VOICE_MODELS = listOf(
+            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-2.0-flash-lite",
+            "gemini-2.0-flash",
+            "gemini-2.5-flash"
+        )
+
         fun selectFastestChatModels(preferredId: String): List<String> {
             val clean = preferredId.trim()
             val list = mutableListOf<String>()
@@ -845,6 +1197,33 @@ class GeminiDirectAiRepository(
                 list.add(1, clean)
             }
             return list.distinct()
+        }
+
+        fun selectFastestVoiceModels(preferredId: String): List<String> {
+            val clean = preferredId.trim()
+            val list = mutableListOf<String>()
+            if (clean.isNotBlank() && "flash-lite" in clean.lowercase() && "pro" !in clean.lowercase()) {
+                list.add(clean)
+            }
+            list.addAll(FAST_VOICE_MODELS)
+            return list.distinct()
+        }
+
+        fun buildFastVoiceSystemPrompt(
+            activeBackgroundTasks: List<String> = emptyList(),
+            memoryHint: String = ""
+        ): String = buildString {
+            append(PERMANENT_IDENTITY_BLOCK)
+            append("\nVoice fast-path rules: Answer in 1 to 2 short spoken sentences with zero filler, markdown, or code blocks. Match the user's language (natural spoken Bengali or concise English).")
+            if (activeBackgroundTasks.isNotEmpty()) {
+                append("\nActive background tasks running right now: ")
+                append(activeBackgroundTasks.joinToString(", "))
+                append(". If asked about task status, say briefly that you are still working on it; otherwise answer directly.")
+            }
+            if (memoryHint.isNotBlank()) {
+                append("\nBrief memory: ")
+                append(memoryHint.take(400))
+            }
         }
 
         val PERMANENT_IDENTITY_BLOCK = """

@@ -264,16 +264,23 @@ class GitHubSelfSyncClient(
         )
     }
 
-    suspend fun createBackupBranch(
+    suspend fun getBranchHeadShaResult(
+        config: GitHubRepoConfig,
+        token: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        getBranchHeadSha(config, token)
+    }
+
+    suspend fun createBranchFromSha(
         config: GitHubRepoConfig,
         token: String,
-        backupBranchName: String
+        branchName: String,
+        sha: String
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val headSha = getBranchHeadSha(config, token).getOrThrow()
             val payload = JSONObject()
-                .put("ref", "refs/heads/$backupBranchName")
-                .put("sha", headSha)
+                .put("ref", "refs/heads/$branchName")
+                .put("sha", sha)
             val req = Request.Builder()
                 .url("$baseUrl/repos/${config.owner}/${config.repo}/git/refs")
                 .withGitHubHeaders(token)
@@ -282,10 +289,124 @@ class GitHubSelfSyncClient(
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val detail = resp.body?.string().orEmpty().take(200)
-                    throw IOException("Failed to create GitHub backup branch '$backupBranchName' (HTTP ${resp.code}): $detail")
+                    throw IOException("Failed to create GitHub branch '$branchName' (HTTP ${resp.code}): $detail")
                 }
             }
-            backupBranchName
+            branchName
+        }
+    }
+
+    suspend fun createBackupBranch(
+        config: GitHubRepoConfig,
+        token: String,
+        backupBranchName: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val headSha = getBranchHeadSha(config, token).getOrElse { return@withContext Result.failure(it) }
+        createBranchFromSha(config, token, backupBranchName, headSha)
+    }
+
+    suspend fun deleteBranch(
+        config: GitHubRepoConfig,
+        token: String,
+        branchName: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/repos/${config.owner}/${config.repo}/git/refs/heads/$branchName")
+                .withGitHubHeaders(token)
+                .delete()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful && resp.code != 404) {
+                    throw IOException("Could not delete branch '$branchName' (HTTP ${resp.code})")
+                }
+            }
+        }
+    }
+
+    suspend fun resetBranchToSha(
+        config: GitHubRepoConfig,
+        token: String,
+        branchName: String,
+        targetSha: String,
+        force: Boolean = true
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("sha", targetSha)
+                .put("force", force)
+            val req = Request.Builder()
+                .url("$baseUrl/repos/${config.owner}/${config.repo}/git/refs/heads/$branchName")
+                .withGitHubHeaders(token)
+                .patch(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val apiMsg = runCatching { JSONObject(body).optString("message", "") }.getOrDefault("")
+                    throw IOException("Rollback ref update failed (HTTP ${resp.code}): ${apiMsg.ifBlank { body.take(140) }}")
+                }
+            }
+            targetSha
+        }
+    }
+
+    suspend fun restoreFileFromBranch(
+        config: GitHubRepoConfig,
+        token: String,
+        path: String,
+        backupBranch: String,
+        commitMessage: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val backupCfg = config.copy(branch = backupBranch)
+            val backupFile = fetchFileContent(backupCfg, token, path).getOrThrow()
+            val currentFile = fetchFileContent(config, token, path).getOrThrow()
+            commitFileUpdate(
+                config = config,
+                token = token,
+                path = path,
+                sha = currentFile.sha,
+                newContent = backupFile.content,
+                commitMessage = commitMessage
+            ).getOrThrow()
+        }
+    }
+
+    suspend fun checkWorkflowExists(
+        config: GitHubRepoConfig,
+        token: String,
+        workflowFileName: String = "build-apk.yml"
+    ): Boolean = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/repos/${config.owner}/${config.repo}/actions/workflows/$workflowFileName")
+            .withGitHubHeaders(token)
+            .get()
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    suspend fun triggerWorkflowDispatch(
+        config: GitHubRepoConfig,
+        token: String,
+        workflowFileName: String = "build-apk.yml",
+        refBranch: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().put("ref", refBranch)
+            val req = Request.Builder()
+                .url("$baseUrl/repos/${config.owner}/${config.repo}/actions/workflows/$workflowFileName/dispatches")
+                .withGitHubHeaders(token)
+                .post(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty().take(160)
+                    throw IOException("Workflow dispatch failed (HTTP ${resp.code}): $body")
+                }
+            }
         }
     }
 
@@ -596,6 +717,10 @@ class GitHubSelfSyncClient(
                         l.contains("FAILURE:") ||
                         l.contains("What went wrong") ||
                         l.contains("Unresolved reference") ||
+                        l.contains("No value passed") ||
+                        l.contains("Conflicting overloads") ||
+                        l.contains("Type mismatch") ||
+                        l.contains("Cannot find a parameter") ||
                         l.contains("Compilation error") ||
                         l.contains("##[error]")
                 }

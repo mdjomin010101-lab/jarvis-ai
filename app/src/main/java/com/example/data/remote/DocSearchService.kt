@@ -209,8 +209,10 @@ class DocSearchService(
         var hadNetworkFailure = false
         var lastErrorMsg = ""
 
-        // 1. Try unlearned curated documentation / tutorial URLs across varied sites
-        for (topic in rotatedTopics) {
+        // 1. Try unlearned curated topics & URLs across varied sites (skipping already-learned topics)
+        val unlearnedTopics = rotatedTopics.filterNot { registry.isTopicLearned(it.language, it.topicTitle) }
+            .ifEmpty { rotatedTopics }
+        for (topic in unlearnedTopics) {
             for (url in topic.candidateUrls) {
                 if (registry.isUrlLearned(url)) continue
                 val res = fetchDirectUrl(
@@ -221,7 +223,13 @@ class DocSearchService(
                 )
                 res.onSuccess { doc ->
                     if (doc.codeSnippet.length >= 18 &&
-                        !registry.isAlreadyLearned(doc.sourceUrl, doc.codeSnippet, doc.title)
+                        !registry.isAlreadyLearned(
+                            rawUrl = doc.sourceUrl,
+                            codeSnippet = doc.codeSnippet,
+                            fallbackText = doc.title,
+                            language = topic.language,
+                            topicTitle = doc.title
+                        )
                     ) {
                         registry.advanceTopicOffset(language)
                         return@withContext CodeDiscoveryOutcome.Found(doc)

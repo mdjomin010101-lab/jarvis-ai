@@ -188,9 +188,7 @@ fun AssistantScreen(
 
     fun handleOrbOrMicClick() {
         when {
-            // If mic/live session is listening or connecting, tapping stops the session
-            isAnyMicListening -> onStopVoice()
-            // If Jarvis is speaking or generating, tapping interrupts immediately (barge-in) and listens!
+            // If Jarvis is speaking or generating, tapping interrupts immediately (barge-in) and keeps listening!
             isAnyAssistantSpeaking || isGenerating || voiceState is VoiceInputState.PausedForReply -> {
                 val hasPermission = ContextCompat.checkSelfPermission(
                     context,
@@ -203,6 +201,8 @@ fun AssistantScreen(
                     showMicRationale = true
                 }
             }
+            // If mic/live session is listening or connecting while idle, tapping stops the session
+            isAnyMicListening -> onStopVoice()
             else -> {
                 val hasPermission = ContextCompat.checkSelfPermission(
                     context,
@@ -495,9 +495,12 @@ fun AssistantScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
+                val partialClassicSpeech = (voiceState as? VoiceInputState.Listening)?.partialText.orEmpty()
+                val activeLiveUserText = liveUserTranscript.ifBlank { partialClassicSpeech }
+
                 if (messages.isEmpty() &&
                     streamingReplyText.isBlank() &&
-                    liveUserTranscript.isBlank() &&
+                    activeLiveUserText.isBlank() &&
                     liveAssistantTranscript.isBlank() &&
                     !isGenerating
                 ) {
@@ -527,7 +530,7 @@ fun AssistantScreen(
                             )
                         }
 
-                        if (liveUserTranscript.isNotBlank()) {
+                        if (activeLiveUserText.isNotBlank()) {
                             item(key = "live_user_bubble") {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -548,7 +551,7 @@ fun AssistantScreen(
                                             )
                                             Spacer(modifier = Modifier.height(4.dp))
                                             Text(
-                                                text = liveUserTranscript,
+                                                text = activeLiveUserText,
                                                 style = MaterialTheme.typography.bodyMedium,
                                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                                             )

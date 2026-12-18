@@ -20,6 +20,14 @@ class SecureKeyStore(context: Context) {
     private val _hasApiKey = MutableStateFlow(false)
     val hasApiKey: StateFlow<Boolean> = _hasApiKey.asStateFlow()
 
+    @Volatile
+    private var inMemoryTestKey: String? = null
+
+    internal fun setApiKeyForTest(rawKey: String) {
+        inMemoryTestKey = rawKey.trim().takeIf { it.isNotEmpty() }
+        _hasApiKey.value = inMemoryTestKey != null
+    }
+
     init {
         // Only report hasApiKey = true if the encrypted key can actually be decrypted!
         val check = getApiKeyResult()
@@ -64,6 +72,7 @@ class SecureKeyStore(context: Context) {
     }
 
     fun getApiKeyResult(): Result<String> {
+        inMemoryTestKey?.let { return Result.success(it) }
         val (ivB64, cipherB64) = readEncryptedBlob()
             ?: return Result.failure(IllegalStateException("Settings-এ API Key দিন।"))
 

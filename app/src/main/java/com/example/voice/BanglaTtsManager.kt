@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface TtsStatus {
@@ -31,6 +32,13 @@ class BanglaTtsManager(context: Context) {
     private val pendingUtterances = AtomicInteger(0)
     private var streamCompleted = true
     private var onQueueIdleCallback: (() -> Unit)? = null
+    private var onFirstAudioStartedCallback: ((utteranceId: String, startedAtMs: Long) -> Unit)? = null
+    internal var onSpeechEnqueuedForTest: ((utteranceId: String, text: String) -> Unit)? = null
+    private val firstAudioReportedForStream = AtomicBoolean(false)
+    @Volatile
+    private var lastSpokenSummary: String = ""
+    @Volatile
+    private var lastPlaybackActiveAtMs: Long = 0L
     var externalAudioSuppressor: (() -> Boolean)? = null
 
     init {
@@ -45,10 +53,16 @@ class BanglaTtsManager(context: Context) {
         }.apply {
             setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
+                    val now = VoiceTimingLogger.nowMs()
+                    lastPlaybackActiveAtMs = now
                     _status.value = TtsStatus.Speaking(utteranceId.orEmpty())
+                    if (firstAudioReportedForStream.compareAndSet(false, true)) {
+                        onFirstAudioStartedCallback?.invoke(utteranceId.orEmpty(), now)
+                    }
                 }
 
                 override fun onDone(utteranceId: String?) {
+                    lastPlaybackActiveAtMs = VoiceTimingLogger.nowMs()
                     val remaining = pendingUtterances.decrementAndGet().coerceAtLeast(0)
                     if (remaining == 0 && streamCompleted) {
                         _status.value = readyState ?: TtsStatus.Ready(
@@ -115,6 +129,18 @@ class BanglaTtsManager(context: Context) {
         onQueueIdleCallback = listener
     }
 
+    fun setOnFirstAudioStartedListener(listener: ((utteranceId: String, startedAtMs: Long) -> Unit)?) {
+        onFirstAudioStartedCallback = listener
+    }
+
+    fun isSpeakingOrRecent(graceMs: Long = 500L): Boolean {
+        if (_status.value is TtsStatus.Speaking || pendingUtterances.get() > 0) return true
+        val lastAt = lastPlaybackActiveAtMs
+        return lastAt > 0L && (VoiceTimingLogger.nowMs() - lastAt) <= graceMs
+    }
+
+    fun getLastSpokenSummary(): String = lastSpokenSummary
+
     fun setSpeechRate(rate: Float) {
         speechRate = rate.coerceIn(0.6f, 1.6f)
         tts?.setSpeechRate(speechRate)
@@ -123,6 +149,8 @@ class BanglaTtsManager(context: Context) {
     fun beginStreamedReply() {
         tts?.stop()
         pendingUtterances.set(0)
+        firstAudioReportedForStream.set(false)
+        lastSpokenSummary = ""
         streamCompleted = externalAudioSuppressor?.invoke() == true
     }
 
@@ -135,6 +163,8 @@ class BanglaTtsManager(context: Context) {
         val cleanText = cleanForSpeech(sentence)
         if (cleanText.isBlank()) return
 
+        lastSpokenSummary = (lastSpokenSummary + " " + cleanText).trim().takeLast(320)
+        lastPlaybackActiveAtMs = VoiceTimingLogger.nowMs()
         engine.setSpeechRate(speechRate)
         val queueMode = if (pendingUtterances.get() == 0) {
             TextToSpeech.QUEUE_FLUSH
@@ -146,6 +176,8 @@ class BanglaTtsManager(context: Context) {
         if (result == TextToSpeech.ERROR) {
             pendingUtterances.decrementAndGet().coerceAtLeast(0)
             _status.value = TtsStatus.Error("বাংলা কণ্ঠে উত্তর পড়া যায়নি।")
+        } else {
+            onSpeechEnqueuedForTest?.invoke(messageKey, cleanText)
         }
     }
 
@@ -183,6 +215,9 @@ class BanglaTtsManager(context: Context) {
         }
 
         engine.setSpeechRate(speechRate)
+        firstAudioReportedForStream.set(false)
+        lastSpokenSummary = cleanText.takeLast(320)
+        lastPlaybackActiveAtMs = VoiceTimingLogger.nowMs()
         pendingUtterances.set(1)
         streamCompleted = true
         val result = engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
@@ -192,9 +227,21 @@ class BanglaTtsManager(context: Context) {
         }
     }
 
+    internal fun simulateUtteranceStartForTest(utteranceId: String = "test_utterance") {
+        val now = VoiceTimingLogger.nowMs()
+        lastPlaybackActiveAtMs = now
+        _status.value = TtsStatus.Speaking(utteranceId)
+        if (firstAudioReportedForStream.compareAndSet(false, true)) {
+            onFirstAudioStartedCallback?.invoke(utteranceId, now)
+        }
+    }
+
     fun stop() {
         pendingUtterances.set(0)
         streamCompleted = true
+        firstAudioReportedForStream.set(false)
+        lastSpokenSummary = ""
+        lastPlaybackActiveAtMs = 0L
         tts?.stop()
         readyState?.let { _status.value = it }
     }

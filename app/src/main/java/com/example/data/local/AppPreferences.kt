@@ -9,7 +9,7 @@ data class UserSettings(
     val darkHudTheme: Boolean = true,
     val autoSpeakReplies: Boolean = true,
     val continuousVoiceMode: Boolean = true,
-    val liveVoiceMode: Boolean = true,
+    val liveVoiceMode: Boolean = false,
     val speechRate: Float = 1.0f,
     val voiceSensitivity: Float = 0.75f,
     val askBeforeOnlineSearch: Boolean = true,
@@ -31,7 +31,7 @@ class AppPreferences(context: Context) {
         darkHudTheme = prefs.getBoolean(KEY_DARK_HUD, true),
         autoSpeakReplies = prefs.getBoolean(KEY_AUTO_SPEAK, true),
         continuousVoiceMode = prefs.getBoolean(KEY_CONTINUOUS_VOICE, true),
-        liveVoiceMode = true,
+        liveVoiceMode = prefs.getBoolean(KEY_LIVE_VOICE_MODE, false),
         speechRate = prefs.getFloat(KEY_SPEECH_RATE, 1.0f),
         voiceSensitivity = prefs.getFloat(KEY_VOICE_SENSITIVITY, 0.75f).coerceIn(0.1f, 1.0f),
         askBeforeOnlineSearch = prefs.getBoolean(KEY_ASK_ONLINE, true),
@@ -59,8 +59,8 @@ class AppPreferences(context: Context) {
     }
 
     fun setLiveVoiceMode(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_LIVE_VOICE_MODE, true).apply()
-        _settings.value = _settings.value.copy(liveVoiceMode = true)
+        prefs.edit().putBoolean(KEY_LIVE_VOICE_MODE, enabled).apply()
+        _settings.value = _settings.value.copy(liveVoiceMode = enabled)
     }
 
     fun setSpeechRate(rate: Float) {

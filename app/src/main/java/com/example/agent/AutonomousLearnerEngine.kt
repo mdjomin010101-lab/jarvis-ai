@@ -478,7 +478,15 @@ class AutonomousLearnerEngine(
                                     summary = WebsiteSafetyChecker.sanitizeUntrustedWebContent(rawDoc.summary).ifBlank { rawDoc.summary }
                                 )
 
-                                if (learnedRegistry.isAlreadyLearned(doc.sourceUrl, doc.codeSnippet, doc.title)) {
+                                if (learnedRegistry.isAlreadyLearned(
+                                        rawUrl = doc.sourceUrl,
+                                        codeSnippet = doc.codeSnippet,
+                                        fallbackText = doc.title,
+                                        language = language,
+                                        topicTitle = doc.title
+                                    )
+                                ) {
+                                    learnedRegistry.advanceTopicOffset(language)
                                     continue
                                 }
 
@@ -487,7 +495,8 @@ class AutonomousLearnerEngine(
                                     codeSnippet = doc.codeSnippet,
                                     language = language,
                                     title = doc.title,
-                                    fallbackText = doc.title
+                                    fallbackText = doc.title,
+                                    topicTitle = doc.title
                                 )
                                 if (!recorded) continue
 

@@ -15,14 +15,30 @@ data class LearnedCodeEntry(
     val codeHash: String,
     val language: String,
     val title: String,
+    val topicKey: String = "",
     val dayKey: String,
     val learnedAtMs: Long
 )
 
+data class FixedProblemRecord(
+    val fingerprint: String,
+    val title: String,
+    val suspectedFile: String,
+    val suspectedFunction: String = "",
+    val suspectedLine: Int = 0,
+    val rootCause: String = "",
+    val fixSummaryBn: String = "",
+    val commitOrBackupRef: String = "",
+    val fixedAtMs: Long = System.currentTimeMillis()
+)
+
 /**
- * Persistent registry of every code sample and URL JARVIS has already learned.
- * Guarantees deduplication across restarts via normalized URL + short SHA-256 code hash,
- * and drives multi-language rotation (never repeating HTML or the same code twice).
+ * Persistent learning memory for JARVIS:
+ * 1. Tracks every code sample, URL, and coding topic already learned (with deduplication by
+ *    normalized URL, short SHA-256 code hash, and normalized topic key) so JARVIS never repeats
+ *    the same lesson and always advances to the next topic/step.
+ * 2. Tracks every problem/bug already fixed (by fingerprint + file/function/line + root cause)
+ *    so the same issue is never diagnosed or fixed twice unnecessarily.
  */
 class LearnedCodeRegistry(
     private val storageFile: File
@@ -35,9 +51,12 @@ class LearnedCodeRegistry(
     private val entries = mutableListOf<LearnedCodeEntry>()
     private val learnedUrls = mutableSetOf<String>()
     private val learnedHashes = mutableSetOf<String>()
+    private val learnedTopicKeys = mutableSetOf<String>()
     private val topicOffsets = mutableMapOf<String, Int>()
     private val pageOffsets = mutableMapOf<String, Int>()
     private val dailyCounts = mutableMapOf<String, Int>()
+    private val fixedProblems = mutableListOf<FixedProblemRecord>()
+    private val fixedFingerprints = mutableSetOf<String>()
     private var rotationCursor: Int = 0
 
     init {
@@ -49,15 +68,27 @@ class LearnedCodeRegistry(
         norm.isNotBlank() && norm in learnedUrls
     }
 
+    fun isTopicLearned(language: String, topicTitle: String): Boolean = synchronized(lock) {
+        val key = normalizeTopicKey(language, topicTitle)
+        key.isNotBlank() && key in learnedTopicKeys
+    }
+
     fun isAlreadyLearned(
         rawUrl: String,
         codeSnippet: String,
-        fallbackText: String = ""
+        fallbackText: String = "",
+        language: String = "",
+        topicTitle: String = ""
     ): Boolean = synchronized(lock) {
         val normUrl = normalizeUrl(rawUrl)
         if (normUrl.isNotBlank() && normUrl in learnedUrls) return@synchronized true
         val hash = shortCodeHash(codeSnippet, fallbackText)
-        hash.isNotBlank() && hash in learnedHashes
+        if (hash.isNotBlank() && hash in learnedHashes) return@synchronized true
+        if (language.isNotBlank() && topicTitle.isNotBlank()) {
+            val tKey = normalizeTopicKey(language, topicTitle)
+            if (tKey.isNotBlank() && tKey in learnedTopicKeys) return@synchronized true
+        }
+        false
     }
 
     fun recordLearned(
@@ -66,12 +97,17 @@ class LearnedCodeRegistry(
         language: String,
         title: String,
         fallbackText: String = "",
+        topicTitle: String = "",
         dayKey: String = currentDayKey(),
         learnedAtMs: Long = System.currentTimeMillis()
     ): Boolean = synchronized(lock) {
         val normUrl = normalizeUrl(rawUrl)
         val hash = shortCodeHash(codeSnippet, fallbackText)
-        if (normUrl in learnedUrls || (hash.isNotBlank() && hash in learnedHashes)) {
+        val topicKey = normalizeTopicKey(language, topicTitle.ifBlank { title })
+        if ((normUrl.isNotBlank() && normUrl in learnedUrls) ||
+            (hash.isNotBlank() && hash in learnedHashes) ||
+            (topicTitle.isNotBlank() && topicKey.isNotBlank() && topicKey in learnedTopicKeys)
+        ) {
             return@synchronized false
         }
 
@@ -80,12 +116,14 @@ class LearnedCodeRegistry(
             codeHash = hash,
             language = language.ifBlank { "Code" },
             title = title.trim().take(180),
+            topicKey = topicKey,
             dayKey = dayKey,
             learnedAtMs = learnedAtMs
         )
         entries.add(entry)
         if (normUrl.isNotBlank()) learnedUrls.add(normUrl)
         if (hash.isNotBlank()) learnedHashes.add(hash)
+        if (topicKey.isNotBlank()) learnedTopicKeys.add(topicKey)
         dailyCounts[dayKey] = (dailyCounts[dayKey] ?: 0) + 1
 
         val langIdx = ROTATED_LANGUAGES.indexOfFirst { it.equals(entry.language, ignoreCase = true) }
@@ -97,6 +135,49 @@ class LearnedCodeRegistry(
 
         saveToDisk()
         true
+    }
+
+    fun recordFixedProblem(record: FixedProblemRecord): Boolean = synchronized(lock) {
+        val fp = record.fingerprint.trim().ifBlank {
+            AppDiagnosticsMonitor.computeFingerprint(
+                record.title,
+                record.suspectedFile,
+                record.suspectedFunction,
+                record.suspectedLine
+            )
+        }
+        if (fp in fixedFingerprints) {
+            return@synchronized false
+        }
+        fixedFingerprints.add(fp)
+        fixedProblems.add(0, record.copy(fingerprint = fp))
+        if (fixedProblems.size > 80) {
+            val trimmed = fixedProblems.take(80)
+            fixedProblems.clear()
+            fixedProblems.addAll(trimmed)
+        }
+        saveToDisk()
+        true
+    }
+
+    fun isProblemAlreadyFixed(fingerprint: String): Boolean = synchronized(lock) {
+        fingerprint.isNotBlank() && fingerprint in fixedFingerprints
+    }
+
+    fun findFixedProblem(fingerprint: String): FixedProblemRecord? = synchronized(lock) {
+        fixedProblems.firstOrNull { it.fingerprint == fingerprint }
+    }
+
+    fun getAllFixedProblems(): List<FixedProblemRecord> = synchronized(lock) {
+        fixedProblems.toList()
+    }
+
+    fun getFixedFingerprints(): Set<String> = synchronized(lock) {
+        fixedFingerprints.toSet()
+    }
+
+    fun getLearnedTopicKeys(): Set<String> = synchronized(lock) {
+        learnedTopicKeys.toSet()
     }
 
     fun getLanguageRotationOrder(): List<String> = synchronized(lock) {
@@ -169,22 +250,53 @@ class LearnedCodeRegistry(
                 }
             }
 
+            val topicArr = root.optJSONArray("learnedTopicKeys") ?: JSONArray()
+            for (i in 0 until topicArr.length()) {
+                val tk = topicArr.optString(i, "").trim()
+                if (tk.isNotBlank()) learnedTopicKeys.add(tk)
+            }
+
             val arr = root.optJSONArray("entries") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val url = normalizeUrl(obj.optString("url"))
                 val hash = obj.optString("codeHash")
+                val lang = obj.optString("language", "Code")
+                val title = obj.optString("title", "")
+                val tKey = obj.optString("topicKey", "").ifBlank { normalizeTopicKey(lang, title) }
                 val entry = LearnedCodeEntry(
                     normalizedUrl = url,
                     codeHash = hash,
-                    language = obj.optString("language", "Code"),
-                    title = obj.optString("title", ""),
+                    language = lang,
+                    title = title,
+                    topicKey = tKey,
                     dayKey = obj.optString("dayKey", ""),
                     learnedAtMs = obj.optLong("learnedAtMs", 0L)
                 )
                 entries.add(entry)
                 if (url.isNotBlank()) learnedUrls.add(url)
                 if (hash.isNotBlank()) learnedHashes.add(hash)
+                if (tKey.isNotBlank()) learnedTopicKeys.add(tKey)
+            }
+
+            val fixedArr = root.optJSONArray("fixedProblems") ?: JSONArray()
+            for (i in 0 until fixedArr.length()) {
+                val o = fixedArr.optJSONObject(i) ?: continue
+                val fp = o.optString("fingerprint", "").trim()
+                if (fp.isBlank()) continue
+                val rec = FixedProblemRecord(
+                    fingerprint = fp,
+                    title = o.optString("title", ""),
+                    suspectedFile = o.optString("suspectedFile", ""),
+                    suspectedFunction = o.optString("suspectedFunction", ""),
+                    suspectedLine = o.optInt("suspectedLine", 0),
+                    rootCause = o.optString("rootCause", ""),
+                    fixSummaryBn = o.optString("fixSummaryBn", ""),
+                    commitOrBackupRef = o.optString("commitOrBackupRef", ""),
+                    fixedAtMs = o.optLong("fixedAtMs", 0L)
+                )
+                fixedProblems.add(rec)
+                fixedFingerprints.add(fp)
             }
         }
     }
@@ -203,6 +315,7 @@ class LearnedCodeRegistry(
                 put("dailyCounts", JSONObject().apply {
                     dailyCounts.forEach { (k, v) -> put(k, v) }
                 })
+                put("learnedTopicKeys", JSONArray(learnedTopicKeys.toList()))
                 put("entries", JSONArray().apply {
                     entries.forEach { e ->
                         put(
@@ -211,8 +324,26 @@ class LearnedCodeRegistry(
                                 put("codeHash", e.codeHash)
                                 put("language", e.language)
                                 put("title", e.title)
+                                put("topicKey", e.topicKey)
                                 put("dayKey", e.dayKey)
                                 put("learnedAtMs", e.learnedAtMs)
+                            }
+                        )
+                    }
+                })
+                put("fixedProblems", JSONArray().apply {
+                    fixedProblems.forEach { f ->
+                        put(
+                            JSONObject().apply {
+                                put("fingerprint", f.fingerprint)
+                                put("title", f.title)
+                                put("suspectedFile", f.suspectedFile)
+                                put("suspectedFunction", f.suspectedFunction)
+                                put("suspectedLine", f.suspectedLine)
+                                put("rootCause", f.rootCause)
+                                put("fixSummaryBn", f.fixSummaryBn)
+                                put("commitOrBackupRef", f.commitOrBackupRef)
+                                put("fixedAtMs", f.fixedAtMs)
                             }
                         )
                     }
@@ -238,6 +369,13 @@ class LearnedCodeRegistry(
             "Rust",
             "HTML"
         )
+
+        fun normalizeTopicKey(language: String, topicTitle: String): String {
+            val lang = language.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9+#]+"), "")
+            val title = topicTitle.trim().lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_").trim('_')
+            if (lang.isBlank() || title.isBlank()) return ""
+            return "$lang:$title"
+        }
 
         fun currentDayKey(nowMs: Long = System.currentTimeMillis()): String {
             return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))

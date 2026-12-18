@@ -303,6 +303,51 @@ class JarvisFeaturesUnitTest {
             )
         )
         assertTrue(com.example.agent.SelfMaintenanceEngine.applySurgicalEdits(original, fullRewriteAttempt).isFailure)
+
+        // Reject duplicate function declared inside the same class
+        val dupSameClass = """
+            package com.example
+            class AutonomousLearnerEngine {
+                fun runStudyLoop(openVerifiedBrowserOnStart: Boolean = false) {}
+                fun runStudyLoop(openVerifiedBrowserOnStart: Boolean = false) {}
+            }
+        """.trimIndent()
+        val dupErr = com.example.agent.SelfMaintenanceEngine.validateKotlinCompilationSafety(original, dupSameClass)
+        assertTrue("Expected duplicate error, got $dupErr", dupErr != null && dupErr.contains("Duplicate"))
+
+        // Allow same method signature in two distinct classes in the same file
+        val sameMethodDistinctClasses = """
+            package com.example
+            class FirstTarget {
+                fun readSourceFile(path: String): String = path
+            }
+            class SecondTarget {
+                fun readSourceFile(path: String): String = path
+            }
+        """.trimIndent()
+        assertEquals(
+            null,
+            com.example.agent.SelfMaintenanceEngine.detectDuplicateKotlinDeclarations(sameMethodDistinctClasses)
+        )
+
+        // Reject misspelled type, wrong problemId param on reportProblem, and TODO stubs
+        val typoCode = """
+            package com.example
+            class AutonomousLearnerEngine {
+                val s = utonomousStudyState.IDLE
+            }
+        """.trimIndent()
+        val typoErr = com.example.agent.SelfMaintenanceEngine.validateKotlinCompilationSafety(original, typoCode)
+        assertTrue("Expected utonomousStudyState typo rejection, got $typoErr", typoErr != null && typoErr.contains("utonomousStudyState"))
+
+        val wrongParamCode = """
+            package com.example
+            class AppDiagnosticsMonitor {
+                fun check() { reportProblem(problemId = "p1", summary = "err") }
+            }
+        """.trimIndent()
+        val wrongParamErr = com.example.agent.SelfMaintenanceEngine.validateKotlinCompilationSafety(original, wrongParamCode)
+        assertTrue("Expected problemId parameter error, got $wrongParamErr", wrongParamErr != null && wrongParamErr.contains("problemId"))
     }
 
     @Test
@@ -474,6 +519,20 @@ class JarvisFeaturesUnitTest {
         val loudNegative = encodePcm16(-30_000)
         val clampedNeg = decodePcm16(com.example.voice.GeminiLiveVoiceManager.applyMicSensitivityGain(loudNegative, 1.0f)).toInt()
         assertTrue("Expected negative soft-clipped sample >= -32768, got $clampedNeg", clampedNeg in -32_768..-26_000)
+    }
+
+    @Test
+    fun `voice vad window stays within 700 to 1000ms and fast voice prioritizes lightest flash model`() {
+        listOf(0.1f, 0.5f, 0.75f, 1.0f).forEach { sens ->
+            val (completeMs, possibleMs) = com.example.voice.BanglaVoiceInputManager.computeVadSilenceWindowMs(sens)
+            assertTrue("Expected complete silence in 700..1000ms for sens=$sens, got $completeMs", completeMs in 700L..1000L)
+            assertTrue("Expected possible silence in 650..900ms for sens=$sens, got $possibleMs", possibleMs in 650L..900L)
+            assertTrue(possibleMs <= completeMs)
+        }
+
+        val voiceModels = GeminiDirectAiRepository.selectFastestVoiceModels("gemini-2.5-pro")
+        assertTrue("Fast voice path must prefer flash-lite first", voiceModels.first().contains("flash-lite"))
+        assertFalse("Fast voice path must exclude pro models", voiceModels.any { "pro" in it.lowercase() })
     }
 
     private fun assertNotNull(value: Any?) {

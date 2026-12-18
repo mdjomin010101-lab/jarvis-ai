@@ -371,22 +371,6 @@ class WebProjectBuilder(
         return match
     }
 
-    private fun buildFastGenerationConfig(modelId: String): JSONObject {
-        val genConfig = JSONObject()
-            .put("temperature", 0.4)
-            .put("maxOutputTokens", 4096)
-        val lower = modelId.lowercase(Locale.US)
-        when {
-            lower.startsWith("gemini-2.5") -> {
-                genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-            }
-            lower.startsWith("gemini-3") || lower.startsWith("gemini-4") -> {
-                genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
-            }
-        }
-        return genConfig
-    }
-
     private fun extractStreamChunkText(rawJson: String): String? = runCatching {
         val root = JSONObject(rawJson)
         val candidates = root.optJSONArray("candidates") ?: return null
@@ -435,6 +419,22 @@ class WebProjectBuilder(
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        internal fun buildFastGenerationConfig(modelId: String): JSONObject {
+            val genConfig = JSONObject()
+                .put("temperature", 0.4)
+                .put("maxOutputTokens", 4096)
+            val lower = modelId.lowercase(Locale.US)
+            when {
+                lower.startsWith("gemini-2.5") -> {
+                    genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                }
+                lower.startsWith("gemini-3") -> {
+                    genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
+                }
+            }
+            return genConfig
+        }
 
         val FAST_GAME_SYSTEM_PROMPT = """
             Write the whole game as ONE single HTML file with <style> and <script> inside it.

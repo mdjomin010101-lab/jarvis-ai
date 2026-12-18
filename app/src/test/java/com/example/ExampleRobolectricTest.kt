@@ -16,6 +16,7 @@ import com.example.agent.CorrectionAttemptResult
 import com.example.agent.RecoveryStrategy
 import com.example.agent.SelfCorrectionEngine
 import com.example.agent.SelfMaintenanceEngine
+import com.example.agent.WebProjectBuilder
 import com.example.data.local.AppPreferences
 import com.example.data.local.JarvisDatabase
 import com.example.data.local.JarvisRepository
@@ -692,7 +693,8 @@ class ExampleRobolectricTest {
         assertTrue(setup.has("realtimeInputConfig"))
         val vad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
         assertEquals(80, vad.getInt("prefixPaddingMs"))
-        assertEquals(150, vad.getInt("silenceDurationMs"))
+        assertEquals(750, vad.getInt("silenceDurationMs"))
+        assertTrue(vad.getInt("silenceDurationMs") in 700..1000)
         val liveSys = setup.getJSONObject("systemInstruction")
             .getJSONArray("parts")
             .getJSONObject(0)
@@ -987,9 +989,10 @@ class ExampleRobolectricTest {
         val prefs = AppPreferences(context)
         val keyStore = SecureKeyStore(context)
 
-        // Ensure preference enforces direct Live Voice (no STT -> LLM -> TTS hop)
-        prefs.setLiveVoiceMode(false)
-        assertTrue("liveVoiceMode must remain locked to direct Live audio", prefs.settings.value.liveVoiceMode)
+        // Default is fast Streaming Voice mode; user can toggle Gemini Live direct audio on/off cleanly
+        assertFalse("Default should use fast Streaming Voice mode", prefs.settings.value.liveVoiceMode)
+        prefs.setLiveVoiceMode(true)
+        assertTrue("liveVoiceMode should switch to true for Gemini Live session", prefs.settings.value.liveVoiceMode)
 
         // Configure Robolectric AudioRecord shadow so 16kHz PCM16 captures synthetic Bangla voice frames
         val banglaSpeechFrame = ByteArray(640) { idx -> ((idx * 37) and 0x7F).toByte() }
@@ -1453,6 +1456,394 @@ class ExampleRobolectricTest {
             assertFalse(timedOut.buildPassed)
             assertTrue(timedOut.hasWorkflowRun)
         } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `thinking config omits unsupported MINIMAL setting for gemini-4-hydrogen`() {
+        val gen4 = JSONObject()
+        SelfMaintenanceEngine.applyThinkingOffConfig("gemini-4-hydrogen", gen4)
+        assertFalse("gemini-4-hydrogen must not receive thinkingConfig", gen4.has("thinkingConfig"))
+
+        val webGen4 = WebProjectBuilder.buildFastGenerationConfig("gemini-4-hydrogen")
+        assertFalse("WebProjectBuilder must omit thinkingConfig for gemini-4-hydrogen", webGen4.has("thinkingConfig"))
+
+        val webGen3 = WebProjectBuilder.buildFastGenerationConfig("gemini-3.5-flash-lite")
+        assertEquals("MINIMAL", webGen3.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+    }
+
+    @Test
+    fun `github self update aborts before touching main on staging compile failure and rolls back main on post-push CI failure`(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = AppPreferences(context)
+        val keyStore = SecureKeyStore(context)
+        val ghStore = com.example.data.local.GitHubCredentialStore(context)
+        val memory = MemoryNotesManager(context)
+        val diag = AppDiagnosticsMonitor(context)
+
+        val initialKotlin = """
+            package com.example.agent
+
+            object RollbackHelper {
+                fun version(): Int = 1
+            }
+        """.trimIndent()
+        var currentBranchFile = initialKotlin
+        var mainCommitSha = "commit_good_1"
+        var stagingCommitSha = "staging_commit_1"
+        var putToMainCount = 0
+        var rollbackPatchCount = 0
+        var stagingConclusion = "failure"
+
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val method = ex.requestMethod
+            val query = ex.requestURI.query.orEmpty()
+            fun reply(code: Int, jsonBody: String) {
+                val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                if (code == 204) {
+                    ex.sendResponseHeaders(204, -1)
+                } else {
+                    ex.sendResponseHeaders(code, bytes.size.toLong())
+                    ex.responseBody.use { it.write(bytes) }
+                }
+            }
+            when {
+                method == "GET" && path.endsWith("/git/ref/heads/main") ->
+                    reply(200, """{"object":{"sha":"$mainCommitSha"}}""")
+                method == "GET" && path.contains("/git/ref/heads/jarvis-verify-") ->
+                    reply(200, """{"object":{"sha":"$stagingCommitSha"}}""")
+                method == "POST" && path.endsWith("/git/refs") ->
+                    reply(201, """{"ref":"refs/heads/created"}""")
+                method == "DELETE" && path.contains("/git/refs/heads/") ->
+                    reply(204, "")
+                method == "PATCH" && path.endsWith("/git/refs/heads/main") -> {
+                    rollbackPatchCount++
+                    val body = JSONObject(ex.requestBody.bufferedReader().readText())
+                    mainCommitSha = body.getString("sha")
+                    currentBranchFile = initialKotlin
+                    reply(200, """{"object":{"sha":"$mainCommitSha"}}""")
+                }
+                method == "GET" && path.endsWith("/git/trees/main") ->
+                    reply(200, """{"tree":[{"path":"app/src/main/java/com/example/agent/RollbackHelper.kt"}]}""")
+                method == "GET" && path.endsWith("/actions/workflows/build-apk.yml") ->
+                    reply(200, """{"id":1,"name":"Build"}""")
+                method == "POST" && path.endsWith("/actions/workflows/build-apk.yml/dispatches") ->
+                    reply(204, "")
+                method == "GET" && path.endsWith("/contents/app/src/main/java/com/example/agent/RollbackHelper.kt") -> {
+                    val b64 = android.util.Base64.encodeToString(currentBranchFile.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                    reply(200, """{"sha":"sha_file_1","content":"$b64"}""")
+                }
+                method == "PUT" && path.endsWith("/contents/app/src/main/java/com/example/agent/RollbackHelper.kt") -> {
+                    val reqObj = JSONObject(ex.requestBody.bufferedReader().readText())
+                    val branch = reqObj.optString("branch", "main")
+                    val decoded = String(android.util.Base64.decode(reqObj.getString("content"), android.util.Base64.DEFAULT), Charsets.UTF_8)
+                    if (branch.startsWith("jarvis-verify-")) {
+                        stagingCommitSha = "staging_commit_2"
+                        reply(200, """{"commit":{"sha":"$stagingCommitSha"}}""")
+                    } else {
+                        putToMainCount++
+                        currentBranchFile = decoded
+                        mainCommitSha = "commit_bad_2"
+                        reply(200, """{"commit":{"sha":"$mainCommitSha"}}""")
+                    }
+                }
+                method == "GET" && path.endsWith("/actions/runs") -> {
+                    val sha = if (query.contains("branch=jarvis-verify-") || stagingCommitSha == "staging_commit_2" && putToMainCount == 0) {
+                        stagingCommitSha
+                    } else {
+                        mainCommitSha
+                    }
+                    val conclusion = if (sha.startsWith("staging")) stagingConclusion else "failure"
+                    reply(
+                        200,
+                        """{"workflow_runs":[{"id":55,"head_sha":"$sha","status":"completed","conclusion":"$conclusion","html_url":"https://github.com/shakil/jarvis/actions/runs/55"}]}"""
+                    )
+                }
+                else -> reply(404, """{"message":"not found: $method $path"}""")
+            }
+        }
+        server.start()
+        try {
+            val ghCfg = com.example.data.local.GitHubRepoConfig(owner = "shakil", repo = "jarvis", branch = "main", hasToken = true)
+            val client = com.example.agent.GitHubSelfSyncClient("http://127.0.0.1:${server.address.port}")
+            val engine = SelfMaintenanceEngine(
+                context = context,
+                secureKeyStore = keyStore,
+                preferences = prefs,
+                gitHubStore = ghStore,
+                memoryNotesManager = memory,
+                diagnosticsMonitor = diag,
+                gitHubClient = client,
+                modelCaller = { prompt, _, _ ->
+                    when {
+                        prompt.contains("Choose the ONE best Kotlin file") ->
+                            "app/src/main/java/com/example/agent/RollbackHelper.kt"
+                        prompt.contains("Verify strictly") ->
+                            """{"present":true,"verifiedSymbols":["doubleVersion"],"reason":"Verified"}"""
+                        else ->
+                            """{"simpleSummary":"Added doubleVersion","edits":[{"search":"    fun version(): Int = 1","replace":"    fun version(): Int = 1\n    fun doubleVersion(): Int = 2"}]}"""
+                    }
+                },
+                gitHubAuthProvider = { ghCfg to "ghp_testtoken" }
+            )
+
+            // 1. Staging compile fails -> MUST NOT push to main at all!
+            stagingConclusion = "failure"
+            val stagingAbort = engine.executeApprovedSelfUpdate("Add doubleVersion")
+            assertTrue(stagingAbort is com.example.agent.MaintenanceStatus.Failed)
+            assertEquals("Main branch must not be touched when staging compile fails", 0, putToMainCount)
+            assertEquals("commit_good_1", mainCommitSha)
+
+            // 2. Staging passes, push to main happens, then main CI fails -> MUST automatically roll back main to commit_good_1!
+            stagingConclusion = "success"
+            val postPushRollback = engine.executeApprovedSelfUpdate("Add doubleVersion")
+            assertTrue(postPushRollback is com.example.agent.MaintenanceStatus.Failed)
+            assertEquals(1, putToMainCount)
+            assertEquals("Expected automatic rollback PATCH on main CI failure", 1, rollbackPatchCount)
+            assertEquals("commit_good_1", mainCommitSha)
+            assertFalse(currentBranchFile.contains("doubleVersion"))
+        } finally {
+            ghStore.clearConfig()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `streaming voice path streams partial text, starts TTS on first sentence, keeps recognizer warm, dedups hello, supports barge-in, isolates background tasks, and measures latency`(): Unit = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val prefs = AppPreferences(app)
+        prefs.setLiveVoiceMode(false)
+        prefs.setAutoSpeakReplies(true)
+        prefs.setContinuousVoiceMode(true)
+
+        val keyStore = SecureKeyStore(app)
+        keyStore.setApiKeyForTest("AIzaSyTestVoiceLatencyKey1234567890")
+
+        val backendRequestCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val recordedPrompts = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val holdSlowRequest = java.util.concurrent.atomic.AtomicBoolean(false)
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { ex ->
+            val path = ex.requestURI.path
+            val bodyBytes = ex.requestBody.readBytes()
+            val bodyStr = String(bodyBytes, Charsets.UTF_8)
+            if (path.contains("streamGenerateContent")) {
+                backendRequestCount.incrementAndGet()
+                recordedPrompts.add(bodyStr)
+                if (holdSlowRequest.get()) {
+                    try {
+                        Thread.sleep(900L)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+                val chunk1 = "data: " + JSONObject()
+                    .put(
+                        "candidates",
+                        org.json.JSONArray().put(
+                            JSONObject().put(
+                                "content",
+                                JSONObject().put(
+                                    "parts",
+                                    org.json.JSONArray().put(JSONObject().put("text", "Hello there! "))
+                                )
+                            )
+                        )
+                    ).toString() + "\n\n"
+                val chunk2 = "data: " + JSONObject()
+                    .put(
+                        "candidates",
+                        org.json.JSONArray().put(
+                            JSONObject().put(
+                                "content",
+                                JSONObject().put(
+                                    "parts",
+                                    org.json.JSONArray().put(JSONObject().put("text", "Here is a much longer follow up sentence that arrives later."))
+                                )
+                            )
+                        )
+                    ).toString() + "\n\n"
+
+                ex.responseHeaders.add("Content-Type", "text/event-stream; charset=utf-8")
+                ex.sendResponseHeaders(200, 0)
+                ex.responseBody.use { out ->
+                    out.write(chunk1.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    Thread.sleep(220L)
+                    out.write(chunk2.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+            } else {
+                val empty = """{"models":[{"name":"models/gemini-2.5-flash-lite"}]}""".toByteArray(Charsets.UTF_8)
+                ex.sendResponseHeaders(200, empty.size.toLong())
+                ex.responseBody.use { it.write(empty) }
+            }
+        }
+        server.start()
+
+        val vm = com.example.ui.JarvisViewModel(app)
+        try {
+            vm.setTestApiKeyForTest("AIzaSyTestVoiceLatencyKey1234567890")
+            vm.aiRepository = com.example.data.ai.GeminiDirectAiRepository(
+                secureKeyStore = keyStore,
+                preferences = prefs,
+                baseApiUrl = "http://127.0.0.1:${server.address.port}"
+            )
+            vm.voiceInputManager.setRecognizerFactoryForTest { ctx ->
+                android.speech.SpeechRecognizer.createSpeechRecognizer(ctx)
+            }
+
+            val spokenSentences = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val firstSentenceEnqueuedLatch = java.util.concurrent.CountDownLatch(1)
+            val allTurnLatencySamples = mutableListOf<com.example.voice.VoiceTurnTimingMetrics>()
+
+            vm.ttsManager.onSpeechEnqueuedForTest = { uttId, text ->
+                spokenSentences.add(text)
+                vm.ttsManager.simulateUtteranceStartForTest(uttId)
+                firstSentenceEnqueuedLatch.countDown()
+            }
+
+            // Start streaming voice session & flush main looper so SpeechRecognizer initializes once
+            vm.startOrInterruptVoiceSession()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            val listener = vm.voiceInputManager.recognitionListener
+            assertTrue("Expected warm RecognitionListener attached", listener != null)
+            assertEquals("Expected exactly 1 warm recognizer created", 1, vm.voiceInputManager.getRecognizerCreationCount())
+
+            // 1. Streaming partial speech updates live UI state immediately
+            val partialBundle = android.os.Bundle().apply {
+                putStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("hel"))
+            }
+            listener!!.onPartialResults(partialBundle)
+            val listeningState = vm.voiceInputState.value as com.example.voice.VoiceInputState.Listening
+            assertEquals("hel", listeningState.partialText)
+
+            // 2. End of speech -> final "hello" -> TTS should start on first sentence BEFORE chunk2 (220ms later) finishes!
+            val turnStartMs = com.example.voice.VoiceTimingLogger.nowMs()
+            listener.onEndOfSpeech()
+            val helloBundle = android.os.Bundle().apply {
+                putStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("hello"))
+            }
+            listener.onResults(helloBundle)
+
+            assertTrue(
+                "First sentence should enqueue TTS promptly (err=${vm.assistantError.value}, tts=${vm.ttsStatus.value}, stream=${vm.streamingReplyText.value})",
+                kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                    while (firstSentenceEnqueuedLatch.count > 0) {
+                        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                        delay(10L)
+                    }
+                    true
+                } == true
+            )
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            assertTrue("Expected first spoken sentence to be 'Hello there!'", spokenSentences.firstOrNull()?.contains("Hello there") == true)
+            val measuredBeforeChunk2Ms = com.example.voice.VoiceTimingLogger.nowMs() - turnStartMs
+            val firstMetrics = vm.voiceTurnTiming.value
+            assertTrue("VoiceTurnTimingMetrics must record stages", firstMetrics != null)
+            assertTrue("First audio timestamp must be recorded", firstMetrics!!.firstAudioMs > 0L)
+            assertTrue("Total EOS->FirstAudio must be >= 0", firstMetrics.endOfSpeechToFirstAudioMs >= 0L)
+            allTurnLatencySamples.add(firstMetrics)
+            println("MEASURED_VOICE_LATENCY_TURN1: ${firstMetrics.toLogSummary()} (wallMs=$measuredBeforeChunk2Ms)")
+
+            // 3. Duplicate "hello" arriving right after (e.g. from recognizer bounce) MUST NOT send a second request!
+            val dupeBundle = android.os.Bundle().apply {
+                putStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("Hello!"))
+            }
+            listener.onEndOfSpeech()
+            listener.onResults(dupeBundle)
+            delay(120L)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertEquals("Duplicate 'hello' within debounce window must only trigger 1 backend call", 1, backendRequestCount.get())
+
+            // Wait for Turn 1 full completion, verify warm recognizer was STILL only created once across turns!
+            delay(280L)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            listener.onError(android.speech.SpeechRecognizer.ERROR_NO_MATCH)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertEquals("Warm recognizer must NEVER be recreated across turns or silence", 1, vm.voiceInputManager.getRecognizerCreationCount())
+
+            // 4. In-flight request cancellation + Barge-in verification:
+            // Send a second distinct query while slow server holds, then start talking again to trigger barge-in!
+            holdSlowRequest.set(true)
+            val reqBeforeCancel = backendRequestCount.get()
+            vm.submitVoiceUtterance(
+                com.example.voice.VoiceFinalTranscript(
+                    requestId = 10L,
+                    text = "Explain Android coroutines briefly",
+                    endOfSpeechMs = com.example.voice.VoiceTimingLogger.nowMs(),
+                    transcriptReadyMs = com.example.voice.VoiceTimingLogger.nowMs()
+                )
+            )
+            delay(80L)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertTrue("Second utterance should dispatch immediately", backendRequestCount.get() > reqBeforeCancel)
+
+            // Simulate user barge-in speech while reply is active
+            listener.onPartialResults(
+                android.os.Bundle().apply {
+                    putStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf("stop wait"))
+                }
+            )
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            val cancelledMetrics = vm.voiceTurnTiming.value
+            assertTrue("Barge-in should mark active unstarted reply as cancelled", cancelledMetrics?.cancelled == true)
+            assertFalse("TTS must stop immediately on barge-in", vm.ttsStatus.value is com.example.voice.TtsStatus.Speaking)
+
+            // 5. Fast-path voice while a slow background agent task (Web Project / Self-Update) is running
+            holdSlowRequest.set(false)
+            val secondSentenceLatch = java.util.concurrent.CountDownLatch(1)
+            spokenSentences.clear()
+            vm.ttsManager.onSpeechEnqueuedForTest = { uttId, text ->
+                spokenSentences.add(text)
+                vm.ttsManager.simulateUtteranceStartForTest(uttId)
+                secondSentenceLatch.countDown()
+            }
+
+            // Launch heavy background task (web project build) while user immediately asks status via voice
+            vm.buildWebProject("build a snake game")
+            delay(30L)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            val statusEos = com.example.voice.VoiceTimingLogger.nowMs()
+            vm.submitVoiceUtterance(
+                com.example.voice.VoiceFinalTranscript(
+                    requestId = 20L,
+                    text = "Are you done?",
+                    endOfSpeechMs = statusEos,
+                    transcriptReadyMs = statusEos
+                )
+            )
+            assertTrue(
+                "Immediate voice status response must not wait behind background task",
+                kotlinx.coroutines.withTimeoutOrNull(1_500L) {
+                    while (secondSentenceLatch.count > 0) {
+                        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                        delay(10L)
+                    }
+                    true
+                } == true
+            )
+            assertTrue(
+                "Should reply with non-blocking working status",
+                spokenSentences.any { it.contains("still working", ignoreCase = true) }
+            )
+            val statusMetrics = vm.voiceTurnTiming.value!!
+            println("MEASURED_VOICE_LATENCY_BG_STATUS: ${statusMetrics.toLogSummary()}")
+
+            // And fast voice request payload contains zero bulky tool schemas!
+            assertTrue(recordedPrompts.isNotEmpty())
+            assertFalse(
+                "Fast voice request must NOT attach 19 heavy JSON tool schemas",
+                recordedPrompts.first().contains("\"functionDeclarations\"")
+            )
+            assertEquals("Warm recognizer count must remain 1", 1, vm.voiceInputManager.getRecognizerCreationCount())
+        } finally {
+            vm.stopBanglaVoiceInput()
             server.stop(0)
         }
     }

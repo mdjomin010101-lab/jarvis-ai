@@ -117,9 +117,9 @@ fun JarvisHudOrb(
     )
 
     val primaryGlow = when {
-        isListening -> JarvisCyan
-        isGenerating || isLiveConnecting -> JarvisAmber
         isSpeaking -> JarvisElectricBlue
+        isGenerating || isLiveConnecting -> JarvisAmber
+        isListening -> JarvisCyan
         isPausedForReply -> JarvisElectricBlue
         else -> MaterialTheme.colorScheme.primary
     }
@@ -128,9 +128,9 @@ fun JarvisHudOrb(
         liveVoiceState is LiveVoiceState.Connecting -> "লাইভ ভয়েস সংযোগ হচ্ছে..."
         liveVoiceState is LiveVoiceState.Reconnecting -> "নতুন সেশন পুনঃসংযোগ হচ্ছে..."
         isLiveSpeaking -> "জার্ভিস বলছে • থামাতে ট্যাপ করুন"
+        isClassicSpeaking -> "জার্ভিস বলছে • কথা বলুন বা থামাতে ট্যাপ করুন"
         isLiveListening -> if (liveVoiceState.aecEnabled) "লাইভ কথা (AEC চালু) • বাংলায় বলুন" else "লাইভ কথা • বাংলায় বলুন"
-        isClassicListening -> if (voiceState.isContinuous) "চলমান মাইক • বাংলায় বলুন" else "শুনছি... বাংলায় বলুন"
-        isClassicSpeaking -> "জার্ভিস বলছে... (থামাতে ট্যাপ করুন)"
+        isClassicListening -> if (voiceState.isContinuous) "চলমান স্ট্রিমিং মাইক • বাংলায় বলুন" else "শুনছি... বাংলায় বলুন"
         isGenerating -> "উত্তর আসছে... (থামাতে ট্যাপ করুন)"
         isPausedForReply -> "উত্তর প্রস্তুত হচ্ছে..."
         else -> "প্রস্তুত • কথা বলতে ট্যাপ করুন"
@@ -139,13 +139,13 @@ fun JarvisHudOrb(
     val statusCode = when {
         liveVoiceState is LiveVoiceState.Connecting -> "LIVE // CONNECTING BIDI STREAM"
         liveVoiceState is LiveVoiceState.Reconnecting -> "LIVE // SEAMLESS RESUME"
-        isLiveSpeaking -> "LIVE TX // MIC MUTED • TAP TO INTERRUPT"
+        isLiveSpeaking -> "LIVE TX // TALK OR TAP TO BARGE-IN"
+        isClassicSpeaking -> "TX // STREAMING TTS (BARGE-IN READY)"
         isLiveListening -> "LIVE RX // DIRECT VOICE ACTIVE"
-        isClassicListening -> "RX // CONTINUOUS VOICE ACTIVE"
-        isGenerating -> "CORE // STREAMING GEMINI"
-        isClassicSpeaking -> "TX // VOICE REPLY (TAP TO INTERRUPT)"
-        isPausedForReply -> "SYNC // MIC MUTED DURING REPLY"
-        else -> "SYS // JARVIS LIVE READY"
+        isClassicListening -> "RX // WARM STREAMING MIC"
+        isGenerating -> "CORE // FAST STREAMING GEMINI"
+        isPausedForReply -> "SYNC // PREPARING REPLY"
+        else -> "SYS // JARVIS STREAMING VOICE READY"
     }
 
     Column(
@@ -239,8 +239,8 @@ fun JarvisHudOrb(
             ) {
                 Icon(
                     imageVector = when {
-                        isListening -> Icons.Rounded.Stop
                         isSpeaking -> Icons.Rounded.GraphicEq
+                        isListening -> Icons.Rounded.Stop
                         else -> Icons.Rounded.Mic
                     },
                     contentDescription = statusTitle,

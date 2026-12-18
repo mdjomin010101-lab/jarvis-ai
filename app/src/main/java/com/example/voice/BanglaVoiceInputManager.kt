@@ -11,6 +11,9 @@ import android.speech.SpeechRecognizer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface VoiceInputState {
     data object Idle : VoiceInputState
@@ -23,39 +26,90 @@ sealed interface VoiceInputState {
     data class Error(val message: String) : VoiceInputState
 }
 
-class BanglaVoiceInputManager(private val context: Context) {
+data class VoiceFinalTranscript(
+    val requestId: Long,
+    val text: String,
+    val endOfSpeechMs: Long,
+    val transcriptReadyMs: Long
+)
+
+class BanglaVoiceInputManager(
+    context: Context,
+    recognizerFactory: ((Context) -> SpeechRecognizer)? = null
+) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var recognizerFactory: ((Context) -> SpeechRecognizer)? = recognizerFactory
+
+    internal fun setRecognizerFactoryForTest(factory: ((Context) -> SpeechRecognizer)?) {
+        this.recognizerFactory = factory
+        runOnMain {
+            if (speechRecognizer == null && factory != null) {
+                createAndAttachRecognizer()
+            }
+        }
+    }
 
     private val _state = MutableStateFlow<VoiceInputState>(VoiceInputState.Idle)
     val state: StateFlow<VoiceInputState> = _state.asStateFlow()
 
     private var speechRecognizer: SpeechRecognizer? = null
+    internal var recognitionListener: RecognitionListener? = null
+        private set
+    private val creationCount = AtomicInteger(0)
+    fun getRecognizerCreationCount(): Int = creationCount.get()
+
     private var isListeningEngineActive = false
     private var keepSessionAlive = false
     private var isPausedForAssistant = false
     private var continuousMode = true
     private var consecutiveNetworkErrors = 0
+
     private var onResultCallback: ((String) -> Unit)? = null
+    private var onFinalTranscriptCallback: ((VoiceFinalTranscript) -> Unit)? = null
     private var onPartialResultCallback: ((String) -> Unit)? = null
+
+    private var isAssistantSpeakingProvider: (() -> Boolean)? = null
+    private var isLikelySelfEchoProvider: ((String) -> Boolean)? = null
+    private var onBargeInCallback: ((String) -> Unit)? = null
+
     @Volatile
     private var voiceSensitivity: Float = 0.75f
+
+    private val turnSequence = AtomicLong(0L)
+    private val turnConsumed = AtomicBoolean(false)
+    private val activeTurnEndOfSpeechMs = AtomicLong(0L)
+    private val bargeInTriggeredForTurn = AtomicBoolean(false)
+    private var consecutiveLoudFramesDuringTts = 0
+
+    private var lastDispatchedNormalized: String = ""
+    private var lastDispatchedAtMs: Long = 0L
 
     fun setSensitivity(sensitivity: Float) {
         voiceSensitivity = sensitivity.coerceIn(0.1f, 1.0f)
     }
 
+    fun setBargeInHandler(
+        isAssistantSpeaking: () -> Boolean,
+        isLikelySelfEcho: (String) -> Boolean,
+        onBargeIn: (String) -> Unit
+    ) {
+        isAssistantSpeakingProvider = isAssistantSpeaking
+        isLikelySelfEchoProvider = isLikelySelfEcho
+        onBargeInCallback = onBargeIn
+    }
+
     private fun buildRecognitionIntent(): Intent {
-        val sens = voiceSensitivity.coerceIn(0.1f, 1.0f)
-        val completeSilenceMs = 1100L + (sens * 800L).toLong()
-        val possibleSilenceMs = 700L + (sens * 500L).toLong()
+        val (completeSilenceMs, possibleSilenceMs) = computeVadSilenceWindowMs(voiceSensitivity)
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "bn-BD")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 350L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, completeSilenceMs)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, possibleSilenceMs)
             putExtra(RecognizerIntent.EXTRA_PROMPT, "বাংলায় বলুন...")
@@ -63,7 +117,7 @@ class BanglaVoiceInputManager(private val context: Context) {
     }
 
     private val restartRunnable = Runnable {
-        if (keepSessionAlive && !isPausedForAssistant) {
+        if (keepSessionAlive && !isPausedForAssistant && !isListeningEngineActive) {
             beginListeningInternal()
         }
     }
@@ -72,11 +126,12 @@ class BanglaVoiceInputManager(private val context: Context) {
         prewarm()
     }
 
-    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(appContext)
+    fun isAvailable(): Boolean =
+        recognizerFactory != null || SpeechRecognizer.isRecognitionAvailable(appContext)
 
     /**
-     * Pre-warms SpeechRecognizer on the Main thread so tapping the mic starts immediately
-     * without service-binding delay.
+     * Pre-warms a single persistent SpeechRecognizer once on the Main thread so voice turns
+     * start immediately without per-turn recreation or service-binding delay.
      */
     fun prewarm() {
         runOnMain {
@@ -91,6 +146,18 @@ class BanglaVoiceInputManager(private val context: Context) {
         onPartialResult: ((String) -> Unit)? = null,
         onFinalResult: (String) -> Unit
     ) {
+        startStreamingSession(
+            continuous = continuous,
+            onPartialResult = onPartialResult,
+            onFinalTranscript = { transcript -> onFinalResult(transcript.text) }
+        )
+    }
+
+    fun startStreamingSession(
+        continuous: Boolean,
+        onPartialResult: ((String) -> Unit)? = null,
+        onFinalTranscript: (VoiceFinalTranscript) -> Unit
+    ) {
         if (!isAvailable()) {
             _state.value = VoiceInputState.Error(
                 "এই ডিভাইসে স্পিচ রিকগনিশন সার্ভিস পাওয়া যায়নি। আপনি নিচে বাংলায় টাইপ করতে পারেন।"
@@ -101,22 +168,48 @@ class BanglaVoiceInputManager(private val context: Context) {
         runOnMain {
             mainHandler.removeCallbacks(restartRunnable)
             onPartialResultCallback = onPartialResult
-            onResultCallback = onFinalResult
+            onFinalTranscriptCallback = onFinalTranscript
+            onResultCallback = { text ->
+                val now = VoiceTimingLogger.nowMs()
+                onFinalTranscript(
+                    VoiceFinalTranscript(
+                        requestId = turnSequence.get(),
+                        text = text,
+                        endOfSpeechMs = activeTurnEndOfSpeechMs.get().takeIf { it > 0L } ?: now,
+                        transcriptReadyMs = now
+                    )
+                )
+            }
             continuousMode = continuous
             keepSessionAlive = true
             isPausedForAssistant = false
             consecutiveNetworkErrors = 0
-            beginListeningInternal()
+            consecutiveLoudFramesDuringTts = 0
+            bargeInTriggeredForTurn.set(false)
+            // If the warm recognizer is already actively listening on the same session, keep it running cleanly.
+            if (!isListeningEngineActive) {
+                beginListeningInternal()
+            } else {
+                _state.value = VoiceInputState.Listening(
+                    rmsDb = 0f,
+                    partialText = (_state.value as? VoiceInputState.Listening)?.partialText.orEmpty(),
+                    isContinuous = continuousMode
+                )
+            }
         }
     }
 
+    /**
+     * Legacy helper kept for explicit non-continuous speech output flows.
+     * In continuous warm mode, SpeechRecognizer stays warm for barge-in instead of tearing down.
+     */
     fun pauseForAssistantOutput() {
         runOnMain {
-            if (!keepSessionAlive) return@runOnMain
+            if (!keepSessionAlive || continuousMode) return@runOnMain
             isPausedForAssistant = true
             mainHandler.removeCallbacks(restartRunnable)
             cancelActiveEngineOnly()
-            _state.value = VoiceInputState.PausedForReply(isContinuous = continuousMode)
+            _state.value = VoiceInputState.PausedForReply(isContinuous = false)
         }
     }
 
@@ -125,7 +218,9 @@ class BanglaVoiceInputManager(private val context: Context) {
             if (!keepSessionAlive || !continuousMode) return@runOnMain
             isPausedForAssistant = false
             mainHandler.removeCallbacks(restartRunnable)
-            beginListeningInternal()
+            if (!isListeningEngineActive) {
+                beginListeningInternal()
+            }
         }
     }
 
@@ -156,6 +251,7 @@ class BanglaVoiceInputManager(private val context: Context) {
             } catch (_: Exception) {
             } finally {
                 speechRecognizer = null
+                recognitionListener = null
                 isListeningEngineActive = false
             }
         }
@@ -170,11 +266,15 @@ class BanglaVoiceInputManager(private val context: Context) {
             return
         }
 
+        if (isListeningEngineActive) return
+
         try {
-            if (isListeningEngineActive) {
-                recognizer.cancel()
-                isListeningEngineActive = false
-            }
+            turnSequence.incrementAndGet()
+            turnConsumed.set(false)
+            activeTurnEndOfSpeechMs.set(0L)
+            bargeInTriggeredForTurn.set(false)
+            consecutiveLoudFramesDuringTts = 0
+
             _state.value = VoiceInputState.Listening(
                 rmsDb = 0f,
                 partialText = "",
@@ -183,10 +283,11 @@ class BanglaVoiceInputManager(private val context: Context) {
             isListeningEngineActive = true
             recognizer.startListening(buildRecognitionIntent())
         } catch (e: Exception) {
-            // Recreate recognizer if the bound service became stale
-            recreateRecognizer()
+            isListeningEngineActive = false
+            // Only recreate the binder if startListening actually threw (e.g. DeadObjectException)
+            recreateRecognizerOnFatalBinderFailure()
             if (keepSessionAlive && !isPausedForAssistant) {
-                mainHandler.postDelayed(restartRunnable, 200L)
+                mainHandler.postDelayed(restartRunnable, 120L)
             } else {
                 _state.value = VoiceInputState.Error(
                     "মাইক চালু করতে সমস্যা হয়েছে: ${e.localizedMessage ?: "অজানা ত্রুটি"}"
@@ -206,12 +307,13 @@ class BanglaVoiceInputManager(private val context: Context) {
         }
     }
 
-    private fun recreateRecognizer() {
+    private fun recreateRecognizerOnFatalBinderFailure() {
         try {
             speechRecognizer?.destroy()
         } catch (_: Exception) {
         }
         speechRecognizer = null
+        recognitionListener = null
         isListeningEngineActive = false
         if (isAvailable()) {
             createAndAttachRecognizer()
@@ -220,8 +322,11 @@ class BanglaVoiceInputManager(private val context: Context) {
 
     private fun createAndAttachRecognizer(): SpeechRecognizer? {
         if (!isAvailable()) return null
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
-        recognizer.setRecognitionListener(object : RecognitionListener {
+        val recognizer = recognizerFactory?.invoke(appContext)
+            ?: SpeechRecognizer.createSpeechRecognizer(appContext)
+        creationCount.incrementAndGet()
+
+        val listener = object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 if (keepSessionAlive && !isPausedForAssistant) {
                     _state.value = VoiceInputState.Listening(
@@ -233,14 +338,13 @@ class BanglaVoiceInputManager(private val context: Context) {
             }
 
             override fun onBeginningOfSpeech() {
-                if (keepSessionAlive && !isPausedForAssistant) {
-                    val current = _state.value as? VoiceInputState.Listening
-                    _state.value = VoiceInputState.Listening(
-                        rmsDb = 2f,
-                        partialText = current?.partialText.orEmpty(),
-                        isContinuous = continuousMode
-                    )
-                }
+                if (!keepSessionAlive || isPausedForAssistant) return
+                val current = _state.value as? VoiceInputState.Listening
+                _state.value = VoiceInputState.Listening(
+                    rmsDb = 2f,
+                    partialText = current?.partialText.orEmpty(),
+                    isContinuous = continuousMode
+                )
             }
 
             override fun onRmsChanged(rmsdB: Float) {
@@ -251,6 +355,28 @@ class BanglaVoiceInputManager(private val context: Context) {
                     val gainScale = 0.85f + (sens * 0.65f)
                     val adjusted = ((rmsdB + floorBoost) * gainScale).coerceIn(0f, 12f)
                     _state.value = current.copy(rmsDb = adjusted)
+
+                    val speaking = isAssistantSpeakingProvider?.invoke() == true
+                    if (speaking && !bargeInTriggeredForTurn.get()) {
+                        val bargeInThreshold = (8.2f - sens * 1.4f).coerceIn(6.2f, 8.2f)
+                        if (adjusted >= bargeInThreshold) {
+                            consecutiveLoudFramesDuringTts++
+                            if (consecutiveLoudFramesDuringTts >= 3 &&
+                                bargeInTriggeredForTurn.compareAndSet(false, true)
+                            ) {
+                                VoiceTimingLogger.logStage(
+                                    requestId = turnSequence.get(),
+                                    stage = "barge_in_rms_detected",
+                                    detail = "rms=$adjusted"
+                                )
+                                onBargeInCallback?.invoke("")
+                            }
+                        } else {
+                            consecutiveLoudFramesDuringTts = 0
+                        }
+                    } else {
+                        consecutiveLoudFramesDuringTts = 0
+                    }
                 }
             }
 
@@ -258,26 +384,29 @@ class BanglaVoiceInputManager(private val context: Context) {
 
             override fun onEndOfSpeech() {
                 isListeningEngineActive = false
+                val now = VoiceTimingLogger.nowMs()
+                activeTurnEndOfSpeechMs.compareAndSet(0L, now)
+                VoiceTimingLogger.logStage(
+                    requestId = turnSequence.get(),
+                    stage = "end_of_speech"
+                )
             }
 
             override fun onError(error: Int) {
                 isListeningEngineActive = false
-                if (!keepSessionAlive || isPausedForAssistant) {
-                    return
-                }
+                if (!keepSessionAlive || isPausedForAssistant) return
+                if (turnConsumed.get()) return
 
-                // Recoverable silence/busy/transient network errors: keep listening in continuous mode until user stops!
+                // Recoverable silence/busy/transient errors: keep SAME warm SpeechRecognizer instance, never recreate!
                 val isSilenceOrTransient = error == SpeechRecognizer.ERROR_NO_MATCH ||
                     error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                     error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
                     error == SpeechRecognizer.ERROR_CLIENT
 
                 if (isSilenceOrTransient && continuousMode) {
-                    if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
-                        recreateRecognizer()
-                    }
+                    val delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 120L else 40L
                     mainHandler.removeCallbacks(restartRunnable)
-                    mainHandler.postDelayed(restartRunnable, 220L)
+                    mainHandler.postDelayed(restartRunnable, delayMs)
                     return
                 }
 
@@ -286,8 +415,7 @@ class BanglaVoiceInputManager(private val context: Context) {
                     error == SpeechRecognizer.ERROR_SERVER
                 if (isRecoverableNetworkOrServer && continuousMode) {
                     consecutiveNetworkErrors++
-                    val retryDelay = (450L * consecutiveNetworkErrors.coerceAtMost(5))
-                    recreateRecognizer()
+                    val retryDelay = (350L * consecutiveNetworkErrors.coerceAtMost(4))
                     mainHandler.removeCallbacks(restartRunnable)
                     mainHandler.postDelayed(restartRunnable, retryDelay)
                     return
@@ -321,24 +449,57 @@ class BanglaVoiceInputManager(private val context: Context) {
             override fun onResults(results: Bundle?) {
                 isListeningEngineActive = false
                 consecutiveNetworkErrors = 0
+                if (!turnConsumed.compareAndSet(false, true)) {
+                    // Already finalized this recognition turn (prevents duplicate final callbacks)
+                    return
+                }
+
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val text = matches?.firstOrNull()?.trim().orEmpty()
+                val now = VoiceTimingLogger.nowMs()
+                val eosMs = activeTurnEndOfSpeechMs.get().takeIf { it > 0L } ?: now
+                val turnId = turnSequence.get()
 
-                if (text.isNotEmpty()) {
-                    if (continuousMode && keepSessionAlive) {
-                        isPausedForAssistant = true
-                        _state.value = VoiceInputState.PausedForReply(isContinuous = true)
-                    } else {
-                        keepSessionAlive = false
-                        _state.value = VoiceInputState.Idle
+                // Discard self-echo of assistant's own TTS speaker output
+                if (text.isNotEmpty() && isLikelySelfEchoProvider?.invoke(text) == true) {
+                    VoiceTimingLogger.logStage(turnId, "ignored_self_echo", detail = text.take(40))
+                    rearmWarmIfContinuous()
+                    return
+                }
+
+                val normalized = normalizeUtterance(text)
+                val isDuplicateWithinWindow = normalized.isNotBlank() &&
+                    normalized == lastDispatchedNormalized &&
+                    (now - lastDispatchedAtMs) < FINAL_DEBOUNCE_WINDOW_MS
+
+                if (text.isNotEmpty() && !isDuplicateWithinWindow) {
+                    lastDispatchedNormalized = normalized
+                    lastDispatchedAtMs = now
+                    VoiceTimingLogger.logStage(
+                        requestId = turnId,
+                        stage = "transcript_ready",
+                        deltaFromEndOfSpeechMs = (now - eosMs).coerceAtLeast(0L),
+                        detail = text.take(48)
+                    )
+
+                    if (isAssistantSpeakingProvider?.invoke() == true &&
+                        bargeInTriggeredForTurn.compareAndSet(false, true)
+                    ) {
+                        onBargeInCallback?.invoke(text)
                     }
-                    onResultCallback?.invoke(text)
-                } else if (keepSessionAlive && continuousMode && !isPausedForAssistant) {
-                    mainHandler.removeCallbacks(restartRunnable)
-                    mainHandler.postDelayed(restartRunnable, 180L)
+
+                    onFinalTranscriptCallback?.invoke(
+                        VoiceFinalTranscript(
+                            requestId = turnId,
+                            text = text,
+                            endOfSpeechMs = eosMs,
+                            transcriptReadyMs = now
+                        )
+                    )
+
+                    rearmWarmIfContinuous()
                 } else {
-                    keepSessionAlive = false
-                    _state.value = VoiceInputState.Idle
+                    rearmWarmIfContinuous()
                 }
             }
 
@@ -348,17 +509,47 @@ class BanglaVoiceInputManager(private val context: Context) {
                     ?.firstOrNull()
                     ?.trim()
                     .orEmpty()
+                if (partial.isBlank()) return
+
+                // Suppress assistant self-echo from partial barge-in/transcript display
+                if (isAssistantSpeakingProvider?.invoke() == true) {
+                    if (isLikelySelfEchoProvider?.invoke(partial) == true) {
+                        return
+                    }
+                    // Genuine user speech during TTS playback -> immediate barge-in!
+                    if (partial.length >= 2 && bargeInTriggeredForTurn.compareAndSet(false, true)) {
+                        VoiceTimingLogger.logStage(
+                            requestId = turnSequence.get(),
+                            stage = "barge_in_partial_speech",
+                            detail = partial.take(36)
+                        )
+                        onBargeInCallback?.invoke(partial)
+                    }
+                }
+
                 val current = _state.value
-                if (current is VoiceInputState.Listening && partial.isNotBlank()) {
+                if (current is VoiceInputState.Listening) {
                     _state.value = current.copy(partialText = partial)
                     onPartialResultCallback?.invoke(partial)
                 }
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
-        })
+        }
+        recognizer.setRecognitionListener(listener)
+        recognitionListener = listener
         speechRecognizer = recognizer
         return recognizer
+    }
+
+    private fun rearmWarmIfContinuous() {
+        if (keepSessionAlive && continuousMode && !isPausedForAssistant) {
+            mainHandler.removeCallbacks(restartRunnable)
+            mainHandler.post(restartRunnable)
+        } else {
+            keepSessionAlive = false
+            _state.value = VoiceInputState.Idle
+        }
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -366,6 +557,27 @@ class BanglaVoiceInputManager(private val context: Context) {
             block()
         } else {
             mainHandler.post(block)
+        }
+    }
+
+    companion object {
+        private const val FINAL_DEBOUNCE_WINDOW_MS = 1400L
+
+        internal fun computeVadSilenceWindowMs(sensitivity: Float): Pair<Long, Long> {
+            val sens = sensitivity.coerceIn(0.1f, 1.0f)
+            // Always between 720ms and 960ms (0.7s - 1.0s) for crisp end-of-speech turnaround
+            val completeSilenceMs = (960L - ((sens - 0.1f) / 0.9f) * 240L).toLong().coerceIn(700L, 1000L)
+            val possibleSilenceMs = (completeSilenceMs - 100L).coerceIn(650L, 900L)
+            return completeSilenceMs to possibleSilenceMs
+        }
+
+        internal fun normalizeUtterance(raw: String): String {
+            return raw
+                .trim()
+                .lowercase()
+                .replace(Regex("[\\p{P}\\p{S}]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
         }
     }
 }

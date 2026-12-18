@@ -179,6 +179,22 @@ class MemoryNotesManager(context: Context) {
         appendBlock("\n- [$stamp] **Owner Permission ($label):** ${subject.trim().take(240)}")
     }
 
+    fun appendFixedProblemMemory(
+        title: String,
+        location: String,
+        rootCause: String,
+        fixSummaryBn: String
+    ) {
+        val stamp = timeFormat.format(Date())
+        val block = buildString {
+            append("\n### [$stamp] Fixed Problem (Memory): ${title.trim().take(180)}\n")
+            if (location.isNotBlank()) append("- Location: `$location`\n")
+            if (rootCause.isNotBlank()) append("- Root Cause: ${rootCause.trim().take(280)}\n")
+            if (fixSummaryBn.isNotBlank()) append("- সমাধান: ${fixSummaryBn.trim().take(360)}\n")
+        }
+        appendBlock(block)
+    }
+
     /**
      * Deletes only memories matching the given topic/keywords when explicitly instructed by the owner.
      * Never called automatically.

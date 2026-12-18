@@ -751,6 +751,12 @@ class GeminiLiveVoiceManager(
                 audioToFirstReplyMs = replyMs,
                 chunkDecodeQueueUs = decodeQueueUs
             )
+            VoiceTimingLogger.logStage(
+                requestId = turnId.toLong(),
+                stage = "first_audio_live",
+                deltaFromEndOfSpeechMs = replyMs,
+                detail = "decode=${decodeQueueUs}us"
+            )
         }
     }
 
@@ -931,7 +937,7 @@ class GeminiLiveVoiceManager(
         if (!minimal) {
             val lowerModel = modelId.lowercase()
             when {
-                lowerModel.startsWith("gemini-3") || lowerModel.startsWith("gemini-4") -> {
+                lowerModel.startsWith("gemini-3") -> {
                     generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
                 }
                 lowerModel.startsWith("gemini-2.5") -> {
@@ -939,6 +945,11 @@ class GeminiLiveVoiceManager(
                 }
             }
         }
+
+        val memorySuffix = memoryNotesProvider?.invoke().orEmpty().trim()
+            .takeIf { it.isNotBlank() && !minimal }
+            ?.let { "\n[Owner Memory]\n${it.take(600)}" }
+            .orEmpty()
 
         val setupObj = JSONObject()
             .put("model", "models/$modelId")
@@ -950,7 +961,7 @@ class GeminiLiveVoiceManager(
                     JSONArray().put(
                         JSONObject().put(
                             "text",
-                            GeminiDirectAiRepository.LIVE_CHAT_SYSTEM_INSTRUCTION
+                            GeminiDirectAiRepository.LIVE_CHAT_SYSTEM_INSTRUCTION + memorySuffix
                         )
                     )
                 )
@@ -973,7 +984,7 @@ class GeminiLiveVoiceManager(
                         .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                         .put("endOfSpeechSensitivity", endSensitivity)
                         .put("prefixPaddingMs", 80)
-                        .put("silenceDurationMs", 150)
+                        .put("silenceDurationMs", 750)
                 )
             )
             setupObj.put(
@@ -994,31 +1005,13 @@ class GeminiLiveVoiceManager(
 
     private suspend fun seedHistoryIntoSession(webSocket: WebSocket) {
         val provider = historyProvider ?: return
-        val memoryNotes = memoryNotesProvider?.invoke().orEmpty().trim()
         val recent = runCatching { provider.invoke() }.getOrDefault(emptyList())
             .filter { !it.isSamplePlaceholder && (it.text.isNotBlank() || !it.attachmentPath.isNullOrBlank()) }
             .takeLast(4)
+        if (recent.isEmpty()) return
 
         val turns = JSONArray()
         var lastRole: String? = null
-        val seedBanner = buildString {
-            append("[Voice Mode: 1 ultra-short sentence (<15 words). Call registered tools directly when needed.]\n")
-            if (memoryNotes.isNotBlank()) {
-                append("[Memory]\n")
-                append(memoryNotes.take(900))
-            }
-        }
-        turns.put(
-            JSONObject()
-                .put("role", "user")
-                .put("parts", JSONArray().put(JSONObject().put("text", seedBanner)))
-        )
-        turns.put(
-            JSONObject()
-                .put("role", "model")
-                .put("parts", JSONArray().put(JSONObject().put("text", "ঠিক আছে।")))
-        )
-        lastRole = "model"
 
         for (msg in recent) {
             val role = if (msg.role == "user") "user" else "model"
@@ -1026,7 +1019,7 @@ class GeminiLiveVoiceManager(
                 if (!msg.attachmentName.isNullOrBlank()) {
                     append("[Uploaded ${msg.attachmentKind ?: "file"}: ${msg.attachmentName}] ")
                 }
-                append(msg.text.take(280))
+                append(msg.text.take(240))
             }
             if (role == lastRole && turns.length() > 0) {
                 val prevParts = turns.getJSONObject(turns.length() - 1).getJSONArray("parts")
@@ -1236,6 +1229,7 @@ class GeminiLiveVoiceManager(
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             val buffer = ByteArray(INPUT_FRAME_BYTES)
             var lastUiMeterAt = 0L
+            var consecutiveBargeInFrames = 0
 
             while (shouldStayActive.get()) {
                 val bytesRead = runCatching { recorder.read(buffer, 0, buffer.size) }.getOrDefault(-1)
@@ -1262,9 +1256,20 @@ class GeminiLiveVoiceManager(
                     )
                 }
 
-                // Problem 6: Gate mic input completely while JARVIS is speaking!
+                // Voice barge-in when hardware AEC protects against self-echo; otherwise mute speaker bleed
                 if (isAssistantSpeaking.get()) {
+                    if (aecActive.get() && rmsLevel >= 8.5f) {
+                        consecutiveBargeInFrames++
+                        if (consecutiveBargeInFrames >= 5) {
+                            consecutiveBargeInFrames = 0
+                            interruptAssistantAndListen()
+                        }
+                    } else {
+                        consecutiveBargeInFrames = 0
+                    }
                     continue
+                } else {
+                    consecutiveBargeInFrames = 0
                 }
 
                 synchronized(bufferLock) {

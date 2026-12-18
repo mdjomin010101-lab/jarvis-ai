@@ -65,12 +65,18 @@ import com.example.voice.GeminiLiveVoiceManager
 import com.example.voice.JarvisVoiceForegroundService
 import com.example.voice.LiveVoiceState
 import com.example.voice.TtsStatus
+import com.example.voice.VoiceFinalTranscript
 import com.example.voice.VoiceInputState
+import com.example.voice.VoiceTimingLogger
+import com.example.voice.VoiceTurnTimingMetrics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -87,6 +93,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 enum class MediaActionMode {
     AUTO,
@@ -137,11 +144,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val websiteSafetyChecker = WebsiteSafetyChecker(application, secureKeyStore, preferences)
     private val docSearchService = DocSearchService(websiteSafetyChecker)
     private val mediaAttachmentHelper = MediaAttachmentHelper(application)
-    private val aiRepository: AiRepository = GeminiDirectAiRepository(
+    internal var aiRepository: AiRepository = GeminiDirectAiRepository(
         secureKeyStore = secureKeyStore,
         preferences = preferences,
         outputMediaDir = File(application.filesDir, "generated_media")
     )
+
+    internal fun setTestApiKeyForTest(rawKey: String) {
+        secureKeyStore.setApiKeyForTest(rawKey)
+    }
 
     // Autonomous Agent, Memory, Diagnostics & Self-Maintenance Managers
     val memoryNotesManager = MemoryNotesManager(application)
@@ -278,6 +289,32 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private var activeGenerationJob: Job? = null
 
+    // Dedicated background task scope so heavy agent/coding/search/update work NEVER blocks voice chat
+    private val backgroundTaskScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val backgroundTasksMutex = Mutex()
+    private val _activeBackgroundTasks = MutableStateFlow<List<String>>(emptyList())
+    val activeBackgroundTasks: StateFlow<List<String>> = _activeBackgroundTasks.asStateFlow()
+
+    // Dedicated fast voice conversation tracking, dedup, cancellation, and stage latency telemetry
+    private val _voiceTurnTiming = MutableStateFlow<VoiceTurnTimingMetrics?>(null)
+    val voiceTurnTiming: StateFlow<VoiceTurnTimingMetrics?> = _voiceTurnTiming.asStateFlow()
+
+    @Volatile
+    private var cachedMessagesSnapshot: List<ChatMessageEntity> = emptyList()
+    private val voiceRequestCounter = AtomicLong(0L)
+
+    @Volatile
+    private var activeVoiceRequestId: Long = 0L
+
+    @Volatile
+    private var activeVoiceReplyJob: Job? = null
+
+    @Volatile
+    private var lastVoiceUtteranceNormalized: String = ""
+
+    @Volatile
+    private var lastVoiceUtteranceDispatchedMs: Long = 0L
+
     // Speculative partial-speech streaming cache so classic voice replies start right as user stops speaking
     private val speculativeLock = Mutex()
     private var speculativeJob: Job? = null
@@ -336,15 +373,34 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         ttsManager.setSpeechRate(preferences.settings.value.speechRate)
         voiceInputManager.setSensitivity(preferences.settings.value.voiceSensitivity)
         ttsManager.externalAudioSuppressor = { isLiveChatActive() }
+        ttsManager.setOnFirstAudioStartedListener { _, startedAtMs ->
+            onTtsFirstAudioStarted(startedAtMs)
+        }
         ttsManager.setOnQueueIdleListener {
-            viewModelScope.launch {
-                // Short acoustic tail guard before re-opening classic SpeechRecognizer mic
-                delay(240L)
-                if (!isLiveChatActive()) {
-                    voiceInputManager.resumeAfterAssistantOutput()
-                }
+            if (!isLiveChatActive() && voiceInputManager.state.value is VoiceInputState.PausedForReply) {
+                voiceInputManager.resumeAfterAssistantOutput()
             }
         }
+        voiceInputManager.setBargeInHandler(
+            isAssistantSpeaking = {
+                ttsManager.isSpeakingOrRecent(graceMs = 350L) || activeVoiceReplyJob?.isActive == true
+            },
+            isLikelySelfEcho = { candidate ->
+                isLikelySelfEchoText(
+                    candidate = candidate,
+                    spokenReference = "${ttsManager.getLastSpokenSummary()} ${_streamingReplyText.value}"
+                )
+            },
+            onBargeIn = { trigger ->
+                cancelActiveVoiceReplyForBargeIn(trigger)
+            }
+        )
+        viewModelScope.launch {
+            repository.messages.collect { latest ->
+                cachedMessagesSnapshot = latest
+            }
+        }
+        aiRepository.prewarmVoiceConnection()
         liveVoiceManager.prewarm()
         callMonitor.start()
         diagnosticsMonitor.installUncaughtExceptionMonitor()
@@ -473,19 +529,52 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Barge-in / stop active classic TTS or generation
-        activeGenerationJob?.cancel()
-        activeGenerationJob = null
-        _isGenerating.value = false
-        _streamingReplyText.value = ""
-        ttsManager.stop()
         _assistantError.value = null
 
-        // Direct microphone audio streaming to Gemini Live API (no Speech-to-Text -> LLM -> TTS hop)
+        val useLiveAudio = userSettings.value.liveVoiceMode || !voiceInputManager.isAvailable()
+        if (!useLiveAudio) {
+            liveVoiceManager.stopSession()
+            val isSpeakingOrReplying = ttsManager.status.value is TtsStatus.Speaking ||
+                activeVoiceReplyJob?.isActive == true ||
+                activeGenerationJob?.isActive == true
+
+            if (isSpeakingOrReplying) {
+                // Instant barge-in: stop audio and cancel active reply, keeping warm recognizer listening
+                cancelActiveVoiceReplyForBargeIn("orb_tap")
+                if (voiceInputManager.state.value !is VoiceInputState.Listening) {
+                    aiRepository.prewarmVoiceConnection()
+                    voiceInputManager.startStreamingSession(
+                        continuous = userSettings.value.continuousVoiceMode,
+                        onFinalTranscript = ::submitVoiceUtterance
+                    )
+                }
+                return
+            }
+
+            when (voiceInputManager.state.value) {
+                is VoiceInputState.Listening,
+                is VoiceInputState.PausedForReply -> {
+                    voiceInputManager.stopSession()
+                }
+                is VoiceInputState.Idle,
+                is VoiceInputState.Error -> {
+                    voiceInputManager.clearError()
+                    aiRepository.prewarmVoiceConnection()
+                    voiceInputManager.startStreamingSession(
+                        continuous = userSettings.value.continuousVoiceMode,
+                        onFinalTranscript = ::submitVoiceUtterance
+                    )
+                }
+            }
+            return
+        }
+
+        // Barge-in / stop active classic TTS or generation when switching to Gemini Live mode
+        cancelActiveVoiceReplyForBargeIn("switch_to_live")
         voiceInputManager.stopSession()
+
         when (liveVoiceManager.state.value) {
             is LiveVoiceState.Speaking -> {
-                // Instant tap barge-in: stop JARVIS voice and listen to user right away!
                 liveVoiceManager.interruptAssistantAndListen()
             }
             is LiveVoiceState.Listening,
@@ -503,11 +592,436 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stopBanglaVoiceInput() {
         cancelSpeculativePrefetch()
+        cancelActiveVoiceReplyForBargeIn("stop_session")
         _backgroundVoiceActive.value = false
         liveVoiceManager.stopSession()
         voiceInputManager.stopSession()
         ttsManager.stop()
         JarvisVoiceForegroundService.stopService(getApplication())
+    }
+
+    private fun cancelActiveVoiceReplyForBargeIn(trigger: String) {
+        activeVoiceRequestId = voiceRequestCounter.incrementAndGet()
+        activeVoiceReplyJob?.cancel()
+        activeVoiceReplyJob = null
+        activeGenerationJob?.cancel()
+        activeGenerationJob = null
+        cancelSpeculativePrefetch()
+        _streamingReplyText.value = ""
+        _generationStatusText.value = ""
+        _isGenerating.value = false
+        ttsManager.stop()
+        _voiceTurnTiming.value?.let { prev ->
+            if (prev.firstAudioMs == 0L && !prev.cancelled) {
+                _voiceTurnTiming.value = prev.copy(cancelled = true)
+            }
+        }
+        VoiceTimingLogger.logStage(
+            requestId = activeVoiceRequestId,
+            stage = "barge_in_cancelled_reply",
+            detail = trigger
+        )
+    }
+
+    private fun onTtsFirstAudioStarted(startedAtMs: Long) {
+        val current = _voiceTurnTiming.value ?: return
+        if (current.requestId != activeVoiceRequestId || current.firstAudioMs > 0L || current.cancelled) {
+            return
+        }
+        val updated = current.copy(firstAudioMs = startedAtMs)
+        _voiceTurnTiming.value = updated
+        VoiceTimingLogger.logStage(
+            requestId = updated.requestId,
+            stage = "first_audio",
+            deltaFromEndOfSpeechMs = updated.endOfSpeechToFirstAudioMs,
+            detail = "total_eos_to_first_audio=${updated.endOfSpeechToFirstAudioMs}ms"
+        )
+        VoiceTimingLogger.logSummary(updated)
+    }
+
+    internal fun submitVoiceUtterance(transcript: VoiceFinalTranscript) {
+        val cleanText = transcript.text.trim()
+        if (cleanText.isBlank()) return
+
+        // Suppress residual self-echo from TTS speaker playback
+        val spokenRef = "${ttsManager.getLastSpokenSummary()} ${_streamingReplyText.value}"
+        if (ttsManager.isSpeakingOrRecent(graceMs = 300L) && isLikelySelfEchoText(cleanText, spokenRef)) {
+            VoiceTimingLogger.logStage(
+                requestId = transcript.requestId,
+                stage = "ignored_self_echo",
+                detail = cleanText.take(40)
+            )
+            return
+        }
+
+        val nowMs = VoiceTimingLogger.nowMs()
+        val normalized = normalizeVoiceDedupKey(cleanText)
+        if (normalized.isNotBlank() &&
+            normalized == lastVoiceUtteranceNormalized &&
+            (nowMs - lastVoiceUtteranceDispatchedMs) < VOICE_DUPLICATE_DEBOUNCE_MS
+        ) {
+            VoiceTimingLogger.logStage(
+                requestId = transcript.requestId,
+                stage = "ignored_duplicate_utterance",
+                detail = cleanText.take(40)
+            )
+            return
+        }
+
+        if (!hasApiKey.value) {
+            _assistantError.value = "Settings-এ API Key দিন"
+            voiceInputManager.stopSession()
+            return
+        }
+
+        lastVoiceUtteranceNormalized = normalized
+        lastVoiceUtteranceDispatchedMs = nowMs
+
+        // Assign unique requestId and cancel any in-flight voice request + active TTS immediately
+        val reqId = voiceRequestCounter.incrementAndGet()
+        activeVoiceRequestId = reqId
+        activeVoiceReplyJob?.cancel()
+        activeVoiceReplyJob = null
+        activeGenerationJob?.cancel()
+        activeGenerationJob = null
+        cancelSpeculativePrefetch()
+        ttsManager.stop()
+        _assistantError.value = null
+        _streamingReplyText.value = ""
+        _generationStatusText.value = ""
+
+        val eosMs = transcript.endOfSpeechMs.takeIf { it > 0L } ?: transcript.transcriptReadyMs
+        val transcriptMs = transcript.transcriptReadyMs.takeIf { it > 0L } ?: nowMs
+        _voiceTurnTiming.value = VoiceTurnTimingMetrics(
+            requestId = reqId,
+            mode = "fast_streaming",
+            utterancePreview = cleanText,
+            endOfSpeechMs = eosMs,
+            transcriptReadyMs = transcriptMs
+        )
+        VoiceTimingLogger.logStage(
+            requestId = reqId,
+            stage = "transcript_ready",
+            deltaFromEndOfSpeechMs = (transcriptMs - eosMs).coerceAtLeast(0L),
+            detail = cleanText.take(48)
+        )
+
+        val lower = cleanText.lowercase()
+
+        // 1. Instant handling of pending owner YES/NO approvals
+        if (handlePendingOwnerApproval(cleanText, saveUserTurn = true)) {
+            return
+        }
+
+        // 2. If user asks about running background tasks, reply immediately without waiting!
+        val runningTasks = _activeBackgroundTasks.value
+        if (runningTasks.isNotEmpty() && isBackgroundStatusQuestion(lower)) {
+            val instantStatus = "I'm still working on ${runningTasks.joinToString(", ")} in the background. You can keep chatting meanwhile."
+            speakFastImmediateNotice(
+                reqId = reqId,
+                eosMs = eosMs,
+                userText = cleanText,
+                replyText = instantStatus
+            )
+            return
+        }
+
+        // 3. Heavy agent/coding/self-update tasks go to backgroundTaskScope; voice answers right away!
+        if (isHeavyBackgroundVoiceCommand(lower)) {
+            val launched = dispatchVoiceCommandToBackground(cleanText, lower)
+            if (launched) {
+                val ack = "Got it, I started that in the background. Feel free to keep talking anytime."
+                speakFastImmediateNotice(
+                    reqId = reqId,
+                    eosMs = eosMs,
+                    userText = cleanText,
+                    replyText = ack
+                )
+                return
+            }
+        }
+
+        // 4. Quick phone/memory/stop commands handled directly without full LLM roundtrip
+        if (isStopBackgroundVoiceIntent(lower)) {
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.saveMessage(ChatMessageEntity(role = "user", text = cleanText))
+            }
+            stopBanglaVoiceInput()
+            return
+        }
+        if (isMemoryDeleteIntent(lower) || isVerifiedAdditionsQueryIntent(lower) ||
+            lower.contains("read screen") || lower.contains("what's on screen") ||
+            lower.startsWith("open youtube") || lower.startsWith("open browser") ||
+            lower.startsWith("open chrome") || isDirectWebsiteOpenIntent(lower) ||
+            lower.startsWith("tap ") || lower.startsWith("click ") || lower.startsWith("type ") ||
+            lower == "go back" || lower == "press back" || lower == "go home" || lower == "press home"
+        ) {
+            if (handleAutonomousOwnerCommand(cleanText)) {
+                return
+            }
+        }
+
+        // 5. Fast streaming LLM -> first-sentence TTS path (zero Room/disk I/O before request dispatch!)
+        val recentSnapshot = cachedMessagesSnapshot.takeLast(6)
+        val memHintSnapshot = memoryNotesManager.notesText.value.take(700)
+        val shouldSpeak = canUseLocalTts()
+
+        activeVoiceReplyJob = viewModelScope.launch {
+            val sentenceBuffer = StringBuilder()
+            var ttsStarted = false
+            var firstTokenRecorded = false
+            var firstSentenceRecorded = false
+            var sentenceIndex = 0
+            val dispatchedMs = VoiceTimingLogger.nowMs()
+
+            _voiceTurnTiming.value = _voiceTurnTiming.value?.takeIf { it.requestId == reqId }?.copy(
+                requestDispatchedMs = dispatchedMs
+            )
+            VoiceTimingLogger.logStage(
+                requestId = reqId,
+                stage = "request_dispatched",
+                deltaFromEndOfSpeechMs = (dispatchedMs - eosMs).coerceAtLeast(0L)
+            )
+
+            try {
+                if (shouldSpeak && reqId == activeVoiceRequestId) {
+                    ttsManager.beginStreamedReply()
+                    ttsStarted = true
+                }
+
+                aiRepository.streamFastVoiceReply(
+                    userQuery = cleanText,
+                    recentHistory = recentSnapshot,
+                    memoryHint = memHintSnapshot
+                ).collect { event ->
+                    if (reqId != activeVoiceRequestId) return@collect
+
+                    when (event) {
+                        is AiStreamEvent.StatusUpdate -> Unit
+
+                        is AiStreamEvent.TextDelta -> {
+                            if (!firstTokenRecorded && event.delta.isNotBlank()) {
+                                firstTokenRecorded = true
+                                val tokenMs = VoiceTimingLogger.nowMs()
+                                _voiceTurnTiming.value = _voiceTurnTiming.value?.takeIf { it.requestId == reqId }?.copy(
+                                    modelFirstTokenMs = tokenMs
+                                )
+                                VoiceTimingLogger.logStage(
+                                    requestId = reqId,
+                                    stage = "model_first_token",
+                                    deltaFromEndOfSpeechMs = (tokenMs - eosMs).coerceAtLeast(0L),
+                                    detail = event.delta.take(24)
+                                )
+                            }
+                            _streamingReplyText.value = event.accumulatedRaw
+
+                            if (shouldSpeak && reqId == activeVoiceRequestId) {
+                                sentenceBuffer.append(event.delta)
+                                drainCompletedSentences(sentenceBuffer) { sentence ->
+                                    if (reqId != activeVoiceRequestId) return@drainCompletedSentences
+                                    if (!firstSentenceRecorded) {
+                                        firstSentenceRecorded = true
+                                        val sentenceMs = VoiceTimingLogger.nowMs()
+                                        _voiceTurnTiming.value = _voiceTurnTiming.value?.takeIf { it.requestId == reqId }?.copy(
+                                            firstSentenceReadyMs = sentenceMs
+                                        )
+                                        VoiceTimingLogger.logStage(
+                                            requestId = reqId,
+                                            stage = "first_sentence_ready",
+                                            deltaFromEndOfSpeechMs = (sentenceMs - eosMs).coerceAtLeast(0L),
+                                            detail = sentence.take(40)
+                                        )
+                                    }
+                                    sentenceIndex++
+                                    ttsManager.speakStreamSentence(sentence, "voice_${reqId}_$sentenceIndex")
+                                }
+                            }
+                        }
+
+                        is AiStreamEvent.Completed -> {
+                            if (reqId != activeVoiceRequestId) return@collect
+                            val reply = event.reply
+                            _streamingReplyText.value = ""
+                            _voiceTurnTiming.value = _voiceTurnTiming.value?.takeIf { it.requestId == reqId }?.copy(
+                                modelUsed = reply.modelUsed
+                            )
+
+                            if (shouldSpeak && reqId == activeVoiceRequestId) {
+                                val remaining = sentenceBuffer.toString().trim()
+                                if (remaining.isNotBlank() && !remaining.contains("```")) {
+                                    if (!firstSentenceRecorded) {
+                                        firstSentenceRecorded = true
+                                        val sentenceMs = VoiceTimingLogger.nowMs()
+                                        _voiceTurnTiming.value = _voiceTurnTiming.value?.takeIf { it.requestId == reqId }?.copy(
+                                            firstSentenceReadyMs = sentenceMs
+                                        )
+                                        VoiceTimingLogger.logStage(
+                                            requestId = reqId,
+                                            stage = "first_sentence_ready",
+                                            deltaFromEndOfSpeechMs = (sentenceMs - eosMs).coerceAtLeast(0L),
+                                            detail = remaining.take(40)
+                                        )
+                                    }
+                                    sentenceIndex++
+                                    ttsManager.speakStreamSentence(remaining, "voice_${reqId}_$sentenceIndex")
+                                }
+                                ttsManager.finishStreamedReply()
+                            }
+
+                            // Persist conversation cleanly in background so audio starts unobstructed
+                            backgroundTaskScope.launch {
+                                memoryNotesManager.appendOwnerInstruction(cleanText)
+                                repository.saveMessage(ChatMessageEntity(role = "user", text = cleanText))
+                                repository.saveMessage(
+                                    ChatMessageEntity(
+                                        role = "assistant",
+                                        text = reply.banglaText,
+                                        isSamplePlaceholder = false
+                                    )
+                                )
+                                memoryNotesManager.appendConversationTurn(cleanText, reply.banglaText)
+                            }
+                        }
+
+                        is AiStreamEvent.Error -> {
+                            if (reqId != activeVoiceRequestId) return@collect
+                            _streamingReplyText.value = ""
+                            if (ttsStarted) ttsManager.stop()
+                            _assistantError.value = event.message
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                _streamingReplyText.value = ""
+                if (ttsStarted && reqId != activeVoiceRequestId) {
+                    ttsManager.stop()
+                }
+                throw e
+            } catch (e: Exception) {
+                _streamingReplyText.value = ""
+                if (ttsStarted) ttsManager.stop()
+                _assistantError.value = e.localizedMessage ?: "ভয়েস উত্তর তৈরি করা যায়নি।"
+            }
+        }
+    }
+
+    private fun speakFastImmediateNotice(
+        reqId: Long,
+        eosMs: Long,
+        userText: String,
+        replyText: String
+    ) {
+        val now = VoiceTimingLogger.nowMs()
+        _voiceTurnTiming.value = _voiceTurnTiming.value?.takeIf { it.requestId == reqId }?.copy(
+            requestDispatchedMs = now,
+            modelFirstTokenMs = now,
+            firstSentenceReadyMs = now,
+            modelUsed = "local-fast-path"
+        )
+        VoiceTimingLogger.logStage(
+            requestId = reqId,
+            stage = "first_sentence_ready",
+            deltaFromEndOfSpeechMs = (now - eosMs).coerceAtLeast(0L),
+            detail = replyText.take(40)
+        )
+        backgroundTaskScope.launch {
+            repository.saveMessage(ChatMessageEntity(role = "user", text = userText))
+            repository.saveMessage(
+                ChatMessageEntity(role = "assistant", text = replyText, isSamplePlaceholder = false)
+            )
+        }
+        if (canUseLocalTts() && reqId == activeVoiceRequestId) {
+            ttsManager.beginStreamedReply()
+            ttsManager.speakStreamSentence(replyText, "voice_${reqId}_status")
+            ttsManager.finishStreamedReply()
+        }
+    }
+
+    private fun isHeavyBackgroundVoiceCommand(lower: String): Boolean {
+        return isSelfUpdateIntent(lower) ||
+            isBuildWebProjectIntent(lower) ||
+            isCodingStudyIntent(lower) ||
+            isSuggestionCheckIntent(lower) ||
+            isDiagnosticsCheckIntent(lower)
+    }
+
+    private fun dispatchVoiceCommandToBackground(cleanText: String, lower: String): Boolean {
+        return when {
+            isSelfUpdateIntent(lower) -> {
+                executeSelfUpdateDirectly(cleanText)
+                true
+            }
+            isBuildWebProjectIntent(lower) -> {
+                buildWebProject(cleanText)
+                true
+            }
+            isCodingStudyIntent(lower) -> {
+                launchBackgroundTask("Coding Study") {
+                    memoryNotesManager.appendOwnerInstruction(cleanText)
+                    memoryNotesManager.readNotesBeforeTask()
+                    initiateBrowserCodeLearning(
+                        openBrowser = !lower.contains("without browser"),
+                        speakPrompt = false,
+                        preferredTopic = inferStudyPreferredTopic(lower)
+                    )
+                }
+                true
+            }
+            isSuggestionCheckIntent(lower) -> {
+                checkFeatureSuggestionNow()
+                true
+            }
+            isDiagnosticsCheckIntent(lower) -> {
+                runAppDiagnosticsNow()
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun isBackgroundStatusQuestion(lower: String): Boolean {
+        val statusPhrases = listOf(
+            "are you done", "is it done", "still working", "how is it going", "any progress",
+            "status", "what happened", "did you finish", "finished yet", "done yet",
+            "কাজ শেষ", "কাজ কতদূর", "হয়েছে", "হয়েছে", "শেষ হয়েছে", "শেষ হয়েছে", "কী অবস্থা"
+        )
+        return statusPhrases.any { lower.contains(it) }
+    }
+
+    private fun <T> launchBackgroundTask(label: String, block: suspend () -> T): Job {
+        return backgroundTaskScope.launch {
+            backgroundTasksMutex.withLock {
+                _activeBackgroundTasks.value = (_activeBackgroundTasks.value + label).distinct()
+            }
+            try {
+                block()
+            } finally {
+                backgroundTasksMutex.withLock {
+                    _activeBackgroundTasks.value = _activeBackgroundTasks.value - label
+                }
+            }
+        }
+    }
+
+    private fun normalizeVoiceDedupKey(raw: String): String {
+        return raw
+            .trim()
+            .lowercase()
+            .replace(Regex("[\\p{P}\\p{S}]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun isLikelySelfEchoText(candidate: String, spokenReference: String): Boolean {
+        val normCandidate = normalizeVoiceDedupKey(candidate)
+        val normSpoken = normalizeVoiceDedupKey(spokenReference)
+        if (normCandidate.isBlank() || normSpoken.isBlank()) return false
+        if (normSpoken.contains(normCandidate) && normCandidate.length >= 4) return true
+        val cWords = normCandidate.split(' ').filter { it.length >= 2 }
+        if (cWords.isEmpty()) return false
+        val sWords = normSpoken.split(' ').toSet()
+        val overlap = cWords.count { it in sWords }.toFloat() / cWords.size.toFloat()
+        return overlap >= 0.75f
     }
 
     fun clearVoiceError() {
@@ -993,7 +1507,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             val boundaryIdx = findSentenceBoundary(content) ?: break
             val sentence = content.substring(0, boundaryIdx + 1).trim()
             buffer.delete(0, boundaryIdx + 1)
-            if (sentence.length >= 6 && !sentence.contains("```")) {
+            if (sentence.length >= 2 && !sentence.contains("```")) {
                 onSentenceReady(sentence)
             }
         }
@@ -1003,17 +1517,17 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         for (i in text.indices) {
             val ch = text[i]
             if (ch == '।' || ch == '?' || ch == '!' || ch == '\n') {
-                if (i >= 4) return i
-            } else if ((ch == '.' || ch == ',' || ch == ';') && i >= 12) {
+                if (i >= 2) return i
+            } else if ((ch == '.' || ch == ',' || ch == ';') && i >= 10) {
                 val next = text.getOrNull(i + 1)
                 if (next == null || next.isWhitespace()) {
                     return i
                 }
             }
         }
-        // If no punctuation yet, flush first clause at word boundary around 42 chars so speech starts immediately
-        if (text.length >= 42) {
-            val spaceIdx = text.indexOf(' ', startIndex = 24)
+        // If no punctuation yet, flush first clause at word boundary around 32 chars so speech starts immediately
+        if (text.length >= 32) {
+            val spaceIdx = text.indexOf(' ', startIndex = 18)
             if (spaceIdx > 0) return spaceIdx
         }
         return null
@@ -1807,6 +2321,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             isSpeechAvailable = voiceInputManager.isAvailable(),
             memoryNotesBytes = memoryNotesManager.getFileSizeBytes()
         )
+        val aiRepairSummary = if (hasApiKey.value && netOk) {
+            aiRepository.autoDiagnoseAndRepairAiSystem().fold(
+                onSuccess = { it.summary },
+                onFailure = { it.message ?: "AI self-check failed" }
+            )
+        } else {
+            ""
+        }
         val summary = selfMaintenance.summarizeFastSystemCheck(report)
         val firstFixable = report.problems.firstOrNull {
             it.id != "no_internet" && it.id != "missing_api_key" && it.id != "missing_mic_permission"
@@ -1819,6 +2341,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             .put("elapsedMs", report.elapsedMs)
             .put("problemCount", report.problems.size)
             .put("summary", summary)
+            .apply {
+                if (aiRepairSummary.isNotBlank()) put("aiSystemSummary", aiRepairSummary)
+            }
             .put("awaitingOwnerPermissionToFix", firstFixable != null)
             .apply {
                 if (firstFixable != null) {
@@ -2144,6 +2669,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     companion object {
+        private const val VOICE_DUPLICATE_DEBOUNCE_MS = 1600L
+
         fun isSpeculativeMatch(speculative: String, finalSpeech: String): Boolean {
             val stripPunct = Regex("[\\p{P}\\p{S}]")
             val a = speculative.replace(stripPunct, " ").trim().lowercase().replace(Regex("\\s+"), " ")
@@ -2234,23 +2761,26 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun executeOnlineSearch(query: String) {
         if (_isSearchingOnline.value) return
-        viewModelScope.launch {
+        launchBackgroundTask("Online Docs Search") {
             _isSearchingOnline.value = true
             _onlineSearchError.value = null
-            val result = docSearchService.searchOnlineDocs(
-                query = query,
-                onSiteSafetyVerdict = { _, isSafe, _ ->
-                    if (!isSafe) {
-                        speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_UNSAFE)
+            try {
+                val result = docSearchService.searchOnlineDocs(
+                    query = query,
+                    onSiteSafetyVerdict = { _, isSafe, _ ->
+                        if (!isSafe) {
+                            speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_UNSAFE)
+                        }
                     }
+                )
+                result.onSuccess { items ->
+                    _onlineResults.value = items
+                }.onFailure { err ->
+                    _onlineSearchError.value = err.localizedMessage ?: "অনলাইন ডকুমেন্টেশন সার্চ ব্যর্থ হয়েছে।"
                 }
-            )
-            result.onSuccess { items ->
-                _onlineResults.value = items
-            }.onFailure { err ->
-                _onlineSearchError.value = err.localizedMessage ?: "অনলাইন ডকুমেন্টেশন সার্চ ব্যর্থ হয়েছে।"
+            } finally {
+                _isSearchingOnline.value = false
             }
-            _isSearchingOnline.value = false
         }
     }
 
@@ -2371,10 +2901,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun setAutoSpeakReplies(enabled: Boolean) = preferences.setAutoSpeakReplies(enabled)
     fun setContinuousVoiceMode(enabled: Boolean) = preferences.setContinuousVoiceMode(enabled)
     fun setLiveVoiceMode(enabled: Boolean) {
-        // Direct Gemini Live audio streaming is always enabled so voice never drops back to slow STT -> TTS
-        ttsManager.stop()
-        voiceInputManager.stopSession()
-        preferences.setLiveVoiceMode(true)
+        preferences.setLiveVoiceMode(enabled)
+        if (enabled) {
+            ttsManager.stop()
+            voiceInputManager.stopSession()
+        } else {
+            liveVoiceManager.stopSession()
+            aiRepository.prewarmVoiceConnection()
+        }
     }
     fun setSpeechRate(rate: Float) {
         preferences.setSpeechRate(rate)
@@ -3454,7 +3988,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun buildWebProject(prompt: String) {
         if (prompt.isBlank() || _isBuildingWebProject.value) return
-        viewModelScope.launch {
+        launchBackgroundTask("Web Project Builder") {
             memoryNotesManager.appendOwnerInstruction("Build web project: $prompt")
             buildWebProjectInternal(prompt, saveUserMessage = false)
         }
@@ -3471,10 +4005,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             repository.saveMessage(ChatMessageEntity(role = "user", text = prompt))
         }
         _isBuildingWebProject.value = true
-        _isGenerating.value = true
-        _generationStatusText.value = "দ্রুত গেম কোড লেখা হচ্ছে..."
         _streamingGameCode.value = ""
-        _streamingReplyText.value = ""
 
         try {
             var completedProject: BuiltWebProject? = null
@@ -3485,9 +4016,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 webProjectBuilder.streamBuildWebProject(prompt).collect { event ->
                     when (event) {
                         is WebBuildEvent.CodeChunk -> {
-                            _generationStatusText.value = ""
                             _streamingGameCode.value = event.accumulatedCode
-                            _streamingReplyText.value = event.accumulatedCode
                         }
                         is WebBuildEvent.Completed -> {
                             completedProject = event.project
@@ -3502,13 +4031,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             } ?: false
 
             _streamingGameCode.value = ""
-            _streamingReplyText.value = ""
-            _generationStatusText.value = ""
 
             val primaryBuilt = completedProject
             if (finishedInTime && primaryBuilt != null) {
                 _isBuildingWebProject.value = false
-                _isGenerating.value = false
                 val cacheTag = if (completedFromCache) " (ক্যাশ থেকে দ্রুত লোড)" else ""
                 val msg = "আপনার \"${primaryBuilt.title}\" গেম/অ্যাপ তৈরি হয়ে গেছে$cacheTag!\nখেলতে ওপেন করুন: ${primaryBuilt.url}\nডাউনলোড লিংক: ${primaryBuilt.downloadUrl}"
                 _snackbarMessage.value = "তৈরি সম্পন্ন: ${primaryBuilt.title}"
@@ -3573,8 +4099,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             )
 
             _isBuildingWebProject.value = false
-            _isGenerating.value = false
-            _generationStatusText.value = ""
 
             val recoveredProject = outcome.finalValue
             if (outcome.recovered && recoveredProject != null) {
@@ -3597,10 +4121,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             }
         } finally {
             _isBuildingWebProject.value = false
-            _isGenerating.value = false
-            _generationStatusText.value = ""
             _streamingGameCode.value = ""
-            _streamingReplyText.value = ""
         }
     }
 
@@ -3619,7 +4140,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             "Starting full self-update for \"$clean\": taking backup, updating code, pushing to GitHub, and waiting for the build to complete...",
             speak = false
         )
-        viewModelScope.launch {
+        launchBackgroundTask("Self-Update") {
             val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
                 updateDescription = clean,
                 correctionEngine = selfCorrectionEngine
@@ -3640,7 +4161,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun confirmPendingSelfUpdate() {
         val req = pendingUpdateApproval.value ?: return
-        viewModelScope.launch {
+        launchBackgroundTask("Self-Update") {
             val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
                 updateDescription = req.description,
                 correctionEngine = selfCorrectionEngine
@@ -3690,7 +4211,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun checkFeatureSuggestionNow() {
-        viewModelScope.launch {
+        launchBackgroundTask("Feature Suggestion") {
             val sug = selfMaintenance.checkOnlineFeatureSuggestion(force = true)
             if (sug == null) {
                 val msg = "এই মুহূর্তে নতুন কোনো ফিচার সাজেশন পাওয়া যায়নি (অনলাইন সংযোগ ও API Key চালু থাকলে আবার চেষ্টা করব)।"
@@ -3707,7 +4228,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun acceptPendingSuggestion() {
         val sug = selfMaintenance.acceptPendingSuggestionAndPrepareUpdate() ?: return
-        viewModelScope.launch {
+        launchBackgroundTask("Self-Update") {
             val desc = "Add suggested feature: ${sug.title} — ${sug.simpleDescription}"
             val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
                 updateDescription = desc,
@@ -3761,7 +4282,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun runAppDiagnosticsNow() {
-        viewModelScope.launch {
+        launchBackgroundTask("System Diagnostics") {
             val app = getApplication<Application>()
             val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             val network = cm?.activeNetwork
@@ -3802,7 +4323,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun approveProblemFix(problem: DetectedProblem) {
-        viewModelScope.launch {
+        launchBackgroundTask("Problem Auto-Fix") {
             // Accessibility & missing API key are user-settings actions, not code bugs
             if (problem.id == "accessibility_disabled") {
                 val backup = selfMaintenance.createBackupSnapshot("Before opening Accessibility settings").getOrNull()
@@ -3817,7 +4338,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 phoneControlBridge.openAccessibilitySettings()
                 postAssistantSystemNote("Fix finished. Accessibility সেটিংস খুলে দিয়েছি—অনুগ্রহ করে JARVIS চালু করুন।", speak = false)
-                return@launch
+                return@launchBackgroundTask
             }
 
             val result = selfMaintenance.executeApprovedProblemFix(problem)
@@ -4117,7 +4638,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        activeVoiceReplyJob?.cancel()
         activeGenerationJob?.cancel()
+        backgroundTaskScope.cancel()
         callMonitor.stop()
         autonomousLearner.destroy()
         webProjectBuilder.shutdown()

@@ -59,6 +59,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish Latest Jarvis AI APK Release
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
