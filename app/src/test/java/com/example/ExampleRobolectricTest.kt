@@ -1227,6 +1227,99 @@ class ExampleRobolectricTest {
             org.robolectric.shadows.ShadowAudioRecord.clearSource()
         }
     }
+
+    @Test
+    fun `jarvis executes built-in system tools, checks capabilities before refusing, explains missing accessibility honestly, and honors owner permission`(): Unit = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val vm = com.example.ui.JarvisViewModel(app)
+        try {
+            // 1. check_system_capabilities lists all 19 registered functions & missing permissions
+            val capRes = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_CHECK_SYSTEM_CAPABILITIES,
+                JSONObject().put("requested_task", "read phone screen")
+            )
+            assertTrue(capRes.getBoolean("ok"))
+            val fns = capRes.getJSONArray("registeredFunctions")
+            assertEquals(19, fns.length())
+            assertTrue(capRes.getJSONArray("missingPrerequisites").toString().contains("Accessibility"))
+
+            // 2. control_phone reports exact missing permission instead of fake refusal or crash
+            val phoneRes = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_CONTROL_PHONE,
+                JSONObject().put("action", "read_screen")
+            )
+            assertFalse(phoneRes.getBoolean("ok"))
+            assertTrue(phoneRes.optString("missing").contains("Accessibility"))
+
+            // 3. manage_memory remembers, searches, and forgets cleanly
+            val memSave = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_MANAGE_MEMORY,
+                JSONObject().put("action", "remember").put("content_or_query", "My favorite language is Kotlin")
+            )
+            assertTrue(memSave.getBoolean("ok"))
+            val memSearch = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_MANAGE_MEMORY,
+                JSONObject().put("action", "search").put("content_or_query", "Kotlin")
+            )
+            assertTrue(memSearch.getString("memoryNotes").contains("Kotlin"))
+
+            // 4. manage_knowledge_vault saves and finds note
+            val saveNote = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_MANAGE_KNOWLEDGE_VAULT,
+                JSONObject()
+                    .put("action", "save_note")
+                    .put("title", "Flow Debounce")
+                    .put("topic", "Kotlin")
+                    .put("summary", "Debounce filters rapid emissions in Kotlin Flow.")
+            )
+            assertTrue(saveNote.getBoolean("ok"))
+            val searchNotes = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_MANAGE_KNOWLEDGE_VAULT,
+                JSONObject().put("action", "search_notes").put("query", "Debounce")
+            )
+            assertTrue(searchNotes.getInt("count") >= 1)
+
+            // 5. run_app_diagnostics & manage_storage_cleanup & manage_backups execute cleanly
+            val diagRes = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_RUN_APP_DIAGNOSTICS,
+                JSONObject()
+            )
+            assertTrue(diagRes.getBoolean("ok"))
+
+            val storageRes = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_MANAGE_STORAGE_CLEANUP,
+                JSONObject().put("action", "scan_storage")
+            )
+            assertTrue(storageRes.getBoolean("ok"))
+
+            val backupList = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_MANAGE_BACKUPS,
+                JSONObject().put("action", "list_backups")
+            )
+            assertTrue(backupList.getBoolean("ok"))
+
+            // 6. Task requiring owner permission: asks first, then executes upon yes & reports honest result
+            val askUpdate = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_SELF_UPDATE_APP,
+                JSONObject().put("feature_request", "Add battery percentage helper")
+            )
+            assertTrue(askUpdate.getBoolean("awaitingOwnerPermission"))
+            assertFalse(askUpdate.getBoolean("verified"))
+
+            val declinedUpdate = vm.executeModelToolCall(
+                com.example.data.ai.JarvisModelTools.TOOL_RESPOND_TO_OWNER_PERMISSION,
+                JSONObject().put("decision", "no")
+            )
+            assertTrue(declinedUpdate.getBoolean("ok"))
+            assertFalse(declinedUpdate.getBoolean("approved"))
+        } finally {
+            vm.liveVoiceManager.destroy()
+            vm.autonomousLearner.destroy()
+            vm.webProjectBuilder.shutdown()
+            vm.voiceInputManager.destroy()
+            vm.ttsManager.shutdown()
+        }
+    }
 }
 
 private fun java.io.InputStream.readExactBytes(dest: ByteArray, off: Int, len: Int): Int {

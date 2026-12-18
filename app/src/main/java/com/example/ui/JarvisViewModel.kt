@@ -1025,7 +1025,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             isDirectWebsiteOpenIntent(lower) ||
             isMemoryDeleteIntent(lower) ||
             lower.contains("browser") || lower.contains("chrome") ||
-            lower.contains("ব্রাউজার")
+            lower.contains("ব্রাউজার") ||
+            lower.contains("youtube") || lower.contains("ইউটিউব") ||
+            lower.contains("screen") || lower.contains("স্ক্রিন") ||
+            lower.contains("tap ") || lower.contains("click ") ||
+            lower.contains("backup") || lower.contains("restore") ||
+            lower.contains("storage") || lower.contains("স্টোরেজ") ||
+            lower.contains("remember") || lower.contains("মনে রাখ") ||
+            lower == "yes" || lower == "no" || lower == "হ্যাঁ" || lower == "না"
         if (hasSideEffectIntent) return
 
         val now = System.currentTimeMillis()
@@ -1126,11 +1133,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
      * Real executor backing all registered Gemini function declarations (tools) in both
      * standard chat (`streamBanglaReply`) and Google Live Chat (`BidiGenerateContent`).
      */
-    private suspend fun executeModelToolCall(name: String, args: JSONObject): JSONObject {
+    internal suspend fun executeModelToolCall(name: String, args: JSONObject): JSONObject {
         val history = repository.getAllMessagesOnce()
         val pending = _pendingAttachment.value
 
         return when (name) {
+            JarvisModelTools.TOOL_CHECK_SYSTEM_CAPABILITIES -> {
+                buildSystemCapabilitiesReport(args.optString("requested_task", "").trim())
+            }
+
             JarvisModelTools.TOOL_ANALYZE_UPLOADED_MEDIA -> {
                 val question = args.optString("question", "").trim()
                     .ifBlank { "Please analyze and describe this uploaded media or file concisely." }
@@ -1421,6 +1432,46 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
+            JarvisModelTools.TOOL_OPEN_YOUTUBE -> {
+                val query = args.optString("search_query", "").trim()
+                val res = phoneControlBridge.openYouTubeChecked(query) { spoken ->
+                    speakOutLoudAlways(spoken)
+                }
+                JSONObject()
+                    .put("ok", res.success)
+                    .put("message", res.message)
+                    .put("openedUrl", res.openedUrl)
+                    .apply { if (!res.success) put("error", res.message) }
+            }
+
+            JarvisModelTools.TOOL_CONTROL_PHONE -> {
+                executeControlPhoneTool(args)
+            }
+
+            JarvisModelTools.TOOL_MANAGE_MEMORY -> {
+                executeManageMemoryTool(args)
+            }
+
+            JarvisModelTools.TOOL_MANAGE_KNOWLEDGE_VAULT -> {
+                executeManageKnowledgeTool(args)
+            }
+
+            JarvisModelTools.TOOL_RUN_APP_DIAGNOSTICS -> {
+                executeSystemDiagnosticsTool()
+            }
+
+            JarvisModelTools.TOOL_MANAGE_BACKUPS -> {
+                executeManageBackupsTool(args)
+            }
+
+            JarvisModelTools.TOOL_MANAGE_STORAGE_CLEANUP -> {
+                executeManageStorageTool()
+            }
+
+            JarvisModelTools.TOOL_MANAGE_STUDY_SESSION -> {
+                executeManageStudyTool(args)
+            }
+
             JarvisModelTools.TOOL_SELF_UPDATE_APP -> {
                 val featureRequest = args.optString("feature_request", "").trim()
                 if (featureRequest.isBlank()) {
@@ -1441,8 +1492,593 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
 
-            else -> JSONObject().put("ok", false).put("error", "Unknown function: $name")
+            JarvisModelTools.TOOL_RESPOND_TO_OWNER_PERMISSION -> {
+                executeOwnerPermissionResponseTool(args)
+            }
+
+            else -> JSONObject()
+                .put("ok", false)
+                .put("missing", "No built-in function named '$name' exists in this system.")
+                .put("error", "Unknown function: $name")
         }
+    }
+
+    private suspend fun buildSystemCapabilitiesReport(requestedTask: String): JSONObject {
+        val app = getApplication<Application>()
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val netOk = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val micOk = ContextCompat.checkSelfPermission(
+            app,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val accOk = JarvisAccessibilityService.instance != null
+        val ghCfg = gitHubStore.config.value
+        val selfUpdateReady = selfMaintenance.isWritableTargetConfigured() ||
+            (ghCfg.hasRepoTarget && gitHubStore.getTokenResult().isSuccess)
+        val storage = storageCleanupManager.getStorageStatus()
+
+        val missing = JSONArray()
+        if (!hasApiKey.value) missing.put("Gemini API Key (missing in Settings)")
+        if (!netOk) missing.put("Internet connection")
+        if (!accOk) missing.put("Android Accessibility permission ('JARVIS AI Phone Control' in Settings > Accessibility) for reading screen, tapping, typing, scrolling, back/home")
+        if (!micOk) missing.put("Microphone permission (RECORD_AUDIO)")
+        if (!selfUpdateReady) missing.put("Writable local Android workspace or GitHub owner/repo + token for app self-updates")
+
+        val pendingList = JSONArray()
+        if (_learningPermissionStep.value != LearningPermissionStep.NONE) {
+            pendingList.put("browser_learning:${_learningPermissionStep.value.name}")
+        }
+        if (_pendingDeleteFile.value != null) {
+            pendingList.put("delete_file:${_pendingDeleteFile.value?.name}")
+        }
+        if (pendingProblemFix.value != null) {
+            pendingList.put("fix_problem:${pendingProblemFix.value?.title}")
+        }
+        if (pendingSuggestion.value != null) {
+            pendingList.put("feature_suggestion:${pendingSuggestion.value?.title}")
+        }
+        if (pendingUpdateApproval.value != null) {
+            pendingList.put("self_update:${pendingUpdateApproval.value?.description}")
+        }
+
+        val fnArray = JSONArray()
+        JarvisModelTools.ALL_TOOL_NAMES.forEach { fnArray.put(it) }
+
+        return JSONObject()
+            .put("ok", true)
+            .put("requestedTask", requestedTask)
+            .put("registeredFunctions", fnArray)
+            .put("hasApiKey", hasApiKey.value)
+            .put("internetConnected", netOk)
+            .put("accessibilityConnected", accOk)
+            .put("micPermissionGranted", micOk)
+            .put("selfUpdateReady", selfUpdateReady)
+            .put("storageLow", storage.isLowStorage)
+            .put("freeStorageBytes", storage.freeBytes)
+            .put("builtProjectsCount", builtProjects.value.size)
+            .put("savedBackupsCount", maintenanceBackups.value.size)
+            .put("pendingApprovals", pendingList)
+            .put("missingPrerequisites", missing)
+    }
+
+    private fun executeControlPhoneTool(args: JSONObject): JSONObject {
+        val action = args.optString("action", "").lowercase().trim()
+        val targetText = args.optString("target_text", "").trim()
+        val inputText = args.optString("input_text", "").trim()
+
+        if (action == "open_accessibility_settings") {
+            phoneControlBridge.openAccessibilitySettings()
+            return JSONObject()
+                .put("ok", true)
+                .put("action", action)
+                .put("message", "Opened Android Accessibility Settings so the owner can enable JARVIS AI Phone Control.")
+        }
+
+        if (!phoneControlBridge.isAccessibilityEnabled()) {
+            val res = phoneControlBridge.readScreen()
+            return JSONObject()
+                .put("ok", false)
+                .put("action", action)
+                .put("missing", "Android Accessibility permission ('JARVIS AI Phone Control') is not enabled in Settings > Accessibility.")
+                .put("error", res.message)
+        }
+
+        val res = when (action) {
+            "read_screen" -> phoneControlBridge.readScreen()
+            "tap" -> {
+                if (targetText.isBlank()) {
+                    PhoneActionResult(false, "Missing target_text to tap on screen.")
+                } else {
+                    phoneControlBridge.tapElement(targetText)
+                }
+            }
+            "type_text" -> {
+                if (inputText.isBlank()) {
+                    PhoneActionResult(false, "Missing input_text to type.")
+                } else {
+                    phoneControlBridge.typeText(inputText, targetText.ifBlank { null })
+                }
+            }
+            "scroll_down" -> phoneControlBridge.scrollScreenDown()
+            "back" -> phoneControlBridge.navigateBack()
+            "home" -> phoneControlBridge.navigateHome()
+            else -> PhoneActionResult(false, "Unsupported control_phone action: '$action'. Allowed: read_screen, tap, type_text, scroll_down, back, home, open_accessibility_settings.")
+        }
+        if (action == "read_screen" && res.success) {
+            _screenSummary.value = res.message
+        }
+        return JSONObject()
+            .put("ok", res.success)
+            .put("action", action)
+            .put("message", res.message)
+            .apply { if (!res.success) put("error", res.message) }
+    }
+
+    private fun executeManageMemoryTool(args: JSONObject): JSONObject {
+        val action = args.optString("action", "search").lowercase().trim()
+        val contentOrQuery = args.optString("content_or_query", "").trim()
+        return when (action) {
+            "remember" -> {
+                if (contentOrQuery.isBlank()) {
+                    JSONObject().put("ok", false).put("error", "Nothing provided to remember.")
+                } else {
+                    memoryNotesManager.appendOwnerInstruction(contentOrQuery)
+                    JSONObject()
+                        .put("ok", true)
+                        .put("action", "remember")
+                        .put("saved", contentOrQuery)
+                }
+            }
+            "search" -> {
+                val contextText = memoryNotesManager.buildMemoryPromptContext(contentOrQuery, maxLogChars = 2500)
+                JSONObject()
+                    .put("ok", true)
+                    .put("action", "search")
+                    .put("memoryNotes", contextText.ifBlank { "No saved memories matched yet." })
+            }
+            "forget" -> {
+                if (contentOrQuery.isBlank()) {
+                    JSONObject().put("ok", false).put("error", "Specify what topic to forget.")
+                } else {
+                    val count = memoryNotesManager.forgetMatchingMemories(contentOrQuery)
+                    JSONObject()
+                        .put("ok", true)
+                        .put("action", "forget")
+                        .put("removedCount", count)
+                }
+            }
+            "forget_all" -> {
+                memoryNotesManager.clearAllNotes()
+                JSONObject()
+                    .put("ok", true)
+                    .put("action", "forget_all")
+                    .put("message", "Cleared all persistent memory notes.")
+            }
+            else -> JSONObject()
+                .put("ok", false)
+                .put("error", "Unknown manage_memory action '$action'. Use remember, search, forget, or forget_all.")
+        }
+    }
+
+    private suspend fun executeManageKnowledgeTool(args: JSONObject): JSONObject {
+        val action = args.optString("action", "search_notes").lowercase().trim()
+        val query = args.optString("query", "").trim()
+        return when (action) {
+            "search_notes" -> {
+                val notes = if (query.isBlank()) {
+                    repository.getAllNotesOnce().takeLast(5)
+                } else {
+                    repository.findRelevantNotes(query, limit = 5)
+                }
+                val arr = JSONArray()
+                notes.forEach { n ->
+                    arr.put(
+                        JSONObject()
+                            .put("id", n.id)
+                            .put("title", n.title)
+                            .put("topic", n.topic)
+                            .put("summary", n.summary)
+                            .put("verified", n.isTestedOrVerified)
+                    )
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("count", arr.length())
+                    .put("notes", arr)
+            }
+            "save_note" -> {
+                val title = args.optString("title", "").trim()
+                val topic = args.optString("topic", "Kotlin").trim().ifBlank { "Kotlin" }
+                val summary = args.optString("summary", "").trim()
+                val code = args.optString("code_snippet", "").trim()
+                if (title.isBlank() || summary.isBlank()) {
+                    JSONObject().put("ok", false).put("error", "Both title and summary are required for save_note.")
+                } else {
+                    val now = System.currentTimeMillis()
+                    val noteId = repository.saveNote(
+                        KnowledgeNoteEntity(
+                            title = title,
+                            topic = topic,
+                            summary = summary,
+                            codeSnippet = code,
+                            sourceUrl = "",
+                            sourceName = "Jarvis Assistant",
+                            isTestedOrVerified = false,
+                            createdAt = now,
+                            updatedAt = now
+                        )
+                    )
+                    JSONObject()
+                        .put("ok", true)
+                        .put("noteId", noteId)
+                        .put("title", title)
+                        .put("topic", topic)
+                }
+            }
+            "search_docs" -> {
+                if (query.isBlank()) {
+                    JSONObject().put("ok", false).put("error", "Search query is required for search_docs.")
+                } else {
+                    val res = docSearchService.searchOnlineDocs(query) { _, isSafe, _ ->
+                        speakOutLoudAlways(
+                            if (isSafe) WebsiteSafetyChecker.SPEECH_SITE_SAFE else WebsiteSafetyChecker.SPEECH_SITE_UNSAFE
+                        )
+                    }
+                    res.fold(
+                        onSuccess = { docs ->
+                            _onlineResults.value = docs
+                            val arr = JSONArray()
+                            docs.take(4).forEach { d ->
+                                arr.put(
+                                    JSONObject()
+                                        .put("title", d.title)
+                                        .put("topic", d.topic)
+                                        .put("summary", d.summary.take(280))
+                                        .put("sourceName", d.sourceName)
+                                        .put("sourceUrl", d.sourceUrl)
+                                )
+                            }
+                            JSONObject()
+                                .put("ok", true)
+                                .put("count", arr.length())
+                                .put("results", arr)
+                        },
+                        onFailure = { err ->
+                            JSONObject().put("ok", false).put("error", err.message ?: "Online doc search failed.")
+                        }
+                    )
+                }
+            }
+            else -> JSONObject()
+                .put("ok", false)
+                .put("error", "Unknown manage_knowledge_vault action '$action'. Use search_notes, save_note, or search_docs.")
+        }
+    }
+
+    private suspend fun executeSystemDiagnosticsTool(): JSONObject {
+        val app = getApplication<Application>()
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val netOk = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val micOk = ContextCompat.checkSelfPermission(
+            app,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val report = diagnosticsMonitor.runFastSystemCheck(
+            hasApiKey = hasApiKey.value,
+            isNetworkConnected = netOk,
+            isAccessibilityConnected = isAccessibilityConnected.value,
+            hasMicPermission = micOk,
+            isSpeechAvailable = voiceInputManager.isAvailable(),
+            memoryNotesBytes = memoryNotesManager.getFileSizeBytes()
+        )
+        val summary = selfMaintenance.summarizeFastSystemCheck(report)
+        val firstFixable = report.problems.firstOrNull {
+            it.id != "no_internet" && it.id != "missing_api_key" && it.id != "missing_mic_permission"
+        }
+        if (firstFixable != null) {
+            selfMaintenance.queueProblemForPermission(firstFixable)
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("elapsedMs", report.elapsedMs)
+            .put("problemCount", report.problems.size)
+            .put("summary", summary)
+            .put("awaitingOwnerPermissionToFix", firstFixable != null)
+            .apply {
+                if (firstFixable != null) {
+                    put("pendingFixTitle", firstFixable.title)
+                    put("askOwner", "Fix '${firstFixable.title}'? Ask the owner for yes or no.")
+                }
+            }
+    }
+
+    private suspend fun executeManageBackupsTool(args: JSONObject): JSONObject {
+        val action = args.optString("action", "list_backups").lowercase().trim()
+        val labelOrId = args.optString("label_or_id", "").trim()
+        return when (action) {
+            "create_backup" -> {
+                val res = selfMaintenance.createBackupSnapshot(labelOrId.ifBlank { "Jarvis Voice Backup" })
+                res.fold(
+                    onSuccess = { bk ->
+                        JSONObject()
+                            .put("ok", true)
+                            .put("backupId", bk.id)
+                            .put("label", bk.label)
+                            .put("gitBranch", bk.gitBranchName)
+                    },
+                    onFailure = { err ->
+                        JSONObject().put("ok", false).put("error", err.message ?: "Backup creation failed.")
+                    }
+                )
+            }
+            "list_backups" -> {
+                val arr = JSONArray()
+                maintenanceBackups.value.forEach { bk ->
+                    arr.put(
+                        JSONObject()
+                            .put("id", bk.id)
+                            .put("label", bk.label)
+                            .put("gitBranch", bk.gitBranchName)
+                            .put("createdAtMs", bk.createdAtMs)
+                    )
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("count", arr.length())
+                    .put("backups", arr)
+            }
+            "restore_backup" -> {
+                val target = if (labelOrId.isBlank()) {
+                    maintenanceBackups.value.firstOrNull()
+                } else {
+                    maintenanceBackups.value.firstOrNull {
+                        it.id.equals(labelOrId, ignoreCase = true) ||
+                            it.label.contains(labelOrId, ignoreCase = true)
+                    }
+                }
+                if (target == null) {
+                    JSONObject().put("ok", false).put("error", "No matching backup found to restore.")
+                } else {
+                    selfMaintenance.restoreBackup(target).fold(
+                        onSuccess = { msg -> JSONObject().put("ok", true).put("message", msg) },
+                        onFailure = { err -> JSONObject().put("ok", false).put("error", err.message ?: "Backup restore failed.") }
+                    )
+                }
+            }
+            else -> JSONObject()
+                .put("ok", false)
+                .put("error", "Unknown manage_backups action '$action'. Use create_backup, list_backups, or restore_backup.")
+        }
+    }
+
+    private fun executeManageStorageTool(): JSONObject {
+        val status = storageCleanupManager.getStorageStatus()
+        _storageStatus.value = status
+        val files = storageCleanupManager.scanDisposableFiles()
+            .filter { it.absolutePath !in ignoredFilesForSession }
+        _disposableFiles.value = files
+
+        val first = files.firstOrNull()
+        if (first != null && _pendingDeleteFile.value == null) {
+            _pendingDeleteFile.value = first
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("isLowStorage", status.isLowStorage)
+            .put("freeSpaceFormatted", storageCleanupManager.formatBytes(status.freeBytes))
+            .put("cleanableFileCount", files.size)
+            .put("awaitingOwnerPermissionToDelete", first != null)
+            .apply {
+                if (first != null) {
+                    put("candidateFile", first.name)
+                    put("candidateSize", storageCleanupManager.formatBytes(first.sizeBytes))
+                    put("candidateCategory", first.category)
+                    put("askOwner", "Ask owner permission ('yes' or 'no') before deleting '${first.name}'.")
+                }
+            }
+    }
+
+    private fun executeManageStudyTool(args: JSONObject): JSONObject {
+        val action = args.optString("action", "status").lowercase().trim()
+        return when (action) {
+            "status" -> {
+                val base = JSONObject()
+                    .put("ok", true)
+                    .put("learningPermissionStep", _learningPermissionStep.value.name)
+                when (val st = studyState.value) {
+                    is AutonomousStudyState.Idle -> base
+                        .put("state", "idle")
+                        .put("isRunning", false)
+                        .put("isPaused", false)
+                    is AutonomousStudyState.Studying -> base
+                        .put("state", "studying")
+                        .put("isRunning", true)
+                        .put("isPaused", false)
+                        .put("courseName", st.courseName)
+                        .put("currentTitle", st.currentTitle)
+                        .put("learnedCount", st.totalLearnedCount)
+                    is AutonomousStudyState.Paused -> base
+                        .put("state", "paused")
+                        .put("isRunning", false)
+                        .put("isPaused", true)
+                        .put("courseName", st.courseName)
+                        .put("currentTitle", st.currentTitle)
+                        .put("learnedCount", st.totalLearnedCount)
+                    is AutonomousStudyState.Completed -> base
+                        .put("state", "completed")
+                        .put("isRunning", false)
+                        .put("isPaused", false)
+                        .put("courseName", st.courseName)
+                    is AutonomousStudyState.Error -> base
+                        .put("state", "error")
+                        .put("isRunning", false)
+                        .put("isPaused", false)
+                        .put("error", st.message)
+                }
+            }
+            "pause" -> {
+                pauseAutonomousStudy()
+                JSONObject().put("ok", true).put("message", "Autonomous coding study paused.")
+            }
+            "stop" -> {
+                stopAutonomousStudy(speakFinalMessage = false)
+                JSONObject().put("ok", true).put("message", AutonomousLearnerEngine.COMPLETION_FINAL_MESSAGE)
+            }
+            "list_verified_updates" -> {
+                val summary = selfMaintenance.getLatestVerifiedAdditionsSummary()
+                JSONObject().put("ok", true).put("summary", summary)
+            }
+            else -> JSONObject()
+                .put("ok", false)
+                .put("error", "Unknown manage_study_session action '$action'. Use status, pause, stop, or list_verified_updates.")
+        }
+    }
+
+    private suspend fun executeOwnerPermissionResponseTool(args: JSONObject): JSONObject {
+        val decision = args.optString("decision", "").lowercase().trim()
+        val isYes = decision in listOf("yes", "y", "approve", "approved", "true", "হ্যাঁ")
+        val isNo = decision in listOf("no", "n", "cancel", "decline", "denied", "false", "না")
+        if (!isYes && !isNo) {
+            return JSONObject().put("ok", false).put("error", "Specify decision as 'yes' or 'no'.")
+        }
+
+        if (_learningPermissionStep.value != LearningPermissionStep.NONE) {
+            respondToLearningPermission(approved = isYes, fromScreenTap = false)
+            return JSONObject()
+                .put("ok", true)
+                .put("target", "browser_learning")
+                .put("currentStep", _learningPermissionStep.value.name)
+                .put(
+                    "message",
+                    if (isYes) {
+                        "Owner confirmed. Still waiting for the owner's manual screen tap before opening Chrome."
+                    } else {
+                        "Cancelled browser learning."
+                    }
+                )
+        }
+
+        if (_pendingDeleteFile.value != null) {
+            val targetName = _pendingDeleteFile.value?.name.orEmpty()
+            if (isYes) confirmPendingFileDeletion() else declinePendingFileDeletion()
+            return JSONObject()
+                .put("ok", true)
+                .put("target", "file_deletion")
+                .put("fileName", targetName)
+                .put("approved", isYes)
+                .put("message", if (isYes) "Deleted '$targetName'." else "Kept '$targetName' untouched.")
+        }
+
+        val pendingProblem = pendingProblemFix.value
+        if (pendingProblem != null) {
+            return if (!isYes) {
+                declineProblemFix()
+                JSONObject().put("ok", true).put("target", "problem_fix").put("approved", false)
+            } else if (pendingProblem.id == "accessibility_disabled") {
+                val backup = selfMaintenance.createBackupSnapshot("Before opening Accessibility settings").getOrNull()
+                diagnosticsMonitor.resolveProblem(pendingProblem.id)
+                selfMaintenance.clearPendingProblemFix()
+                memoryNotesManager.appendOwnerDecision("Fix problem (${pendingProblem.title})", approved = true)
+                memoryNotesManager.appendSelfUpdateLog(
+                    kind = "Bug Fix (${pendingProblem.title})",
+                    summary = "Opened Android Accessibility settings for owner.",
+                    backupRef = backup?.id.orEmpty(),
+                    outcome = "Fix finished."
+                )
+                phoneControlBridge.openAccessibilitySettings()
+                JSONObject()
+                    .put("ok", true)
+                    .put("target", "problem_fix")
+                    .put("message", "Opened Accessibility settings so the owner can enable JARVIS AI Phone Control.")
+            } else {
+                when (val res = selfMaintenance.executeApprovedProblemFix(pendingProblem)) {
+                    is MaintenanceStatus.Finished -> JSONObject()
+                        .put("ok", true)
+                        .put("verified", true)
+                        .put("target", "problem_fix")
+                        .put("message", res.message)
+                        .put("summary", res.simpleSummary)
+                    is MaintenanceStatus.Failed -> JSONObject()
+                        .put("ok", false)
+                        .put("verified", false)
+                        .put("target", "problem_fix")
+                        .put("error", res.message)
+                    else -> JSONObject()
+                        .put("ok", false)
+                        .put("target", "problem_fix")
+                        .put("error", "Problem fix did not complete.")
+                }
+            }
+        }
+
+        val pendingSug = pendingSuggestion.value
+        if (pendingSug != null) {
+            return if (!isYes) {
+                declinePendingSuggestion()
+                JSONObject().put("ok", true).put("target", "feature_suggestion").put("approved", false)
+            } else {
+                val accepted = selfMaintenance.acceptPendingSuggestionAndPrepareUpdate()
+                if (accepted == null) {
+                    JSONObject().put("ok", false).put("error", "No pending feature suggestion.")
+                } else {
+                    val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
+                        updateDescription = "Add suggested feature: ${accepted.title} — ${accepted.simpleDescription}",
+                        correctionEngine = selfCorrectionEngine
+                    )
+                    handleSelfUpdateOutcome(outcome)
+                    val finished = outcome.finalValue
+                    val verified = finished != null && finished.targetFile.isNotBlank() && finished.verificationProof.isNotBlank()
+                    JSONObject()
+                        .put("ok", verified)
+                        .put("verified", verified)
+                        .put("target", "feature_suggestion")
+                        .apply {
+                            if (verified && finished != null) {
+                                put("message", finished.message)
+                                put("targetFile", finished.targetFile)
+                            } else {
+                                put("error", outcome.lastError.ifBlank { outcome.spokenMessage })
+                            }
+                        }
+                }
+            }
+        }
+
+        val pendingUpdate = pendingUpdateApproval.value
+        if (pendingUpdate != null) {
+            return if (!isYes) {
+                declinePendingSelfUpdate()
+                JSONObject().put("ok", true).put("target", "self_update").put("approved", false)
+            } else {
+                val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
+                    updateDescription = pendingUpdate.description,
+                    correctionEngine = selfCorrectionEngine
+                )
+                handleSelfUpdateOutcome(outcome)
+                val finished = outcome.finalValue
+                val verified = finished != null && finished.targetFile.isNotBlank() && finished.verificationProof.isNotBlank()
+                JSONObject()
+                    .put("ok", verified)
+                    .put("verified", verified)
+                    .put("target", "self_update")
+                    .apply {
+                        if (verified && finished != null) {
+                            put("message", finished.message)
+                            put("summary", finished.simpleSummary)
+                            put("targetFile", finished.targetFile)
+                        } else {
+                            put("error", outcome.lastError.ifBlank { outcome.spokenMessage })
+                        }
+                    }
+            }
+        }
+
+        return JSONObject()
+            .put("ok", false)
+            .put("error", "No pending owner permission request is waiting right now.")
     }
 
     private suspend fun requestOpenBrowserWithSafetyAndTap(urlOrQuery: String): JSONObject {

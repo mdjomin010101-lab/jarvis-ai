@@ -373,6 +373,8 @@ class SelfMaintenanceEngine(
         }
     }
 
+    suspend fun isWritableTargetConfigured(): Boolean = resolveWritableCodeTarget() != null
+
     private suspend fun resolveWritableCodeTarget(): CodeModificationTarget? {
         val (ghConfig, ghToken) = gitHubAuthProvider()
         if (ghConfig.isConfigured && !ghToken.isNullOrBlank()) {

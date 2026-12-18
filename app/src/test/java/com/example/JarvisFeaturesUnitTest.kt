@@ -209,10 +209,11 @@ class JarvisFeaturesUnitTest {
     }
 
     @Test
-    fun `all media, app-building, links, browser, and self-update functions are listed and Flash-Lite comes first`() {
-        assertEquals(9, JarvisModelTools.ALL_TOOL_NAMES.size)
+    fun `all built-in system functions are listed with no-refusal rules and Flash-Lite comes first`() {
+        assertEquals(19, JarvisModelTools.ALL_TOOL_NAMES.size)
         assertTrue(JarvisModelTools.ALL_TOOL_NAMES.containsAll(
             listOf(
+                JarvisModelTools.TOOL_CHECK_SYSTEM_CAPABILITIES,
                 JarvisModelTools.TOOL_ANALYZE_UPLOADED_MEDIA,
                 JarvisModelTools.TOOL_EDIT_IMAGE,
                 JarvisModelTools.TOOL_GENERATE_IMAGE,
@@ -221,9 +222,22 @@ class JarvisFeaturesUnitTest {
                 JarvisModelTools.TOOL_BUILD_APP_OR_GAME,
                 JarvisModelTools.TOOL_GET_APP_LINKS,
                 JarvisModelTools.TOOL_OPEN_BROWSER_OR_URL,
-                JarvisModelTools.TOOL_SELF_UPDATE_APP
+                JarvisModelTools.TOOL_OPEN_YOUTUBE,
+                JarvisModelTools.TOOL_CONTROL_PHONE,
+                JarvisModelTools.TOOL_MANAGE_MEMORY,
+                JarvisModelTools.TOOL_MANAGE_KNOWLEDGE_VAULT,
+                JarvisModelTools.TOOL_RUN_APP_DIAGNOSTICS,
+                JarvisModelTools.TOOL_MANAGE_BACKUPS,
+                JarvisModelTools.TOOL_MANAGE_STORAGE_CLEANUP,
+                JarvisModelTools.TOOL_MANAGE_STUDY_SESSION,
+                JarvisModelTools.TOOL_SELF_UPDATE_APP,
+                JarvisModelTools.TOOL_RESPOND_TO_OWNER_PERMISSION
             )
         ))
+        assertTrue(JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE.contains("I cannot do this"))
+        assertTrue(JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE.contains("my team must do this"))
+        assertTrue(JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE.contains("check_system_capabilities"))
+        assertTrue(JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE.contains("respond_to_owner_permission"))
 
         val fastModels = GeminiDirectAiRepository.selectFastestChatModels("gemini-2.5-pro")
         assertTrue(fastModels.first().contains("flash-lite"))

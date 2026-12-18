@@ -12,6 +12,7 @@ typealias JarvisToolExecutor = suspend (name: String, args: JSONObject) -> JSONO
  */
 object JarvisModelTools {
 
+    const val TOOL_CHECK_SYSTEM_CAPABILITIES = "check_system_capabilities"
     const val TOOL_ANALYZE_UPLOADED_MEDIA = "analyze_uploaded_media"
     const val TOOL_EDIT_IMAGE = "edit_image"
     const val TOOL_GENERATE_IMAGE = "generate_image"
@@ -20,9 +21,19 @@ object JarvisModelTools {
     const val TOOL_BUILD_APP_OR_GAME = "build_app_or_game"
     const val TOOL_GET_APP_LINKS = "get_app_links"
     const val TOOL_OPEN_BROWSER_OR_URL = "open_browser_or_url"
+    const val TOOL_OPEN_YOUTUBE = "open_youtube"
+    const val TOOL_CONTROL_PHONE = "control_phone"
+    const val TOOL_MANAGE_MEMORY = "manage_memory"
+    const val TOOL_MANAGE_KNOWLEDGE_VAULT = "manage_knowledge_vault"
+    const val TOOL_RUN_APP_DIAGNOSTICS = "run_app_diagnostics"
+    const val TOOL_MANAGE_BACKUPS = "manage_backups"
+    const val TOOL_MANAGE_STORAGE_CLEANUP = "manage_storage_cleanup"
+    const val TOOL_MANAGE_STUDY_SESSION = "manage_study_session"
     const val TOOL_SELF_UPDATE_APP = "self_update_app"
+    const val TOOL_RESPOND_TO_OWNER_PERMISSION = "respond_to_owner_permission"
 
     val ALL_TOOL_NAMES = listOf(
+        TOOL_CHECK_SYSTEM_CAPABILITIES,
         TOOL_ANALYZE_UPLOADED_MEDIA,
         TOOL_EDIT_IMAGE,
         TOOL_GENERATE_IMAGE,
@@ -31,16 +42,39 @@ object JarvisModelTools {
         TOOL_BUILD_APP_OR_GAME,
         TOOL_GET_APP_LINKS,
         TOOL_OPEN_BROWSER_OR_URL,
-        TOOL_SELF_UPDATE_APP
+        TOOL_OPEN_YOUTUBE,
+        TOOL_CONTROL_PHONE,
+        TOOL_MANAGE_MEMORY,
+        TOOL_MANAGE_KNOWLEDGE_VAULT,
+        TOOL_RUN_APP_DIAGNOSTICS,
+        TOOL_MANAGE_BACKUPS,
+        TOOL_MANAGE_STORAGE_CLEANUP,
+        TOOL_MANAGE_STUDY_SESSION,
+        TOOL_SELF_UPDATE_APP,
+        TOOL_RESPOND_TO_OWNER_PERMISSION
     )
 
     const val TOOLS_SYSTEM_DIRECTIVE =
-        "You have all these functions. When the user asks for one of these tasks, call the matching function. Never say a feature does not exist. " +
-            "For any request to update the app or add new features/functions, you MUST call self_update_app — never claim 'Update finished' or 'done' unless verified=true, otherwise say 'I could not add this' and give the reason. " +
-            "Registered functions: analyze_uploaded_media, edit_image, generate_image, image_to_video, create_video, build_app_or_game, get_app_links, open_browser_or_url, self_update_app."
+        "You are Jarvis AI. You have all these functions. When the user asks for one of these tasks, call the matching function. Never say a feature does not exist. " +
+            "SYSTEM RULE: Know and remember all built-in system functions at all times. If a function exists in your system for the user's request, you MUST do it with that function — DO NOT refuse, DO NOT say 'I cannot do this', and DO NOT say 'my team must do this'. " +
+            "Before saying you cannot do anything, call check_system_capabilities and inspect your registered functions first; only say you cannot do something if the function or required device permission is truly missing, and explain clearly what is missing. " +
+            "If a task needs the owner's permission (browser learning, external sites, self-update code edits, problem fixes, or deleting storage files), ask first; once the owner says yes, call respond_to_owner_permission (or the matching tool) and complete the task yourself. " +
+            "Complete tasks properly, report the clear result, and always be honest: if something fails, state clearly that it failed and why (never claim 'Update finished' or 'done' unless verified=true, otherwise say 'I could not add this' and give the reason). " +
+            "Registered functions: check_system_capabilities, analyze_uploaded_media, edit_image, generate_image, image_to_video, create_video, build_app_or_game, get_app_links, open_browser_or_url, open_youtube, control_phone, manage_memory, manage_knowledge_vault, run_app_diagnostics, manage_backups, manage_storage_cleanup, manage_study_session, self_update_app, respond_to_owner_permission."
 
     fun buildGeminiToolsArray(): JSONArray {
         val declarations = JSONArray()
+            .put(
+                declaration(
+                    name = TOOL_CHECK_SYSTEM_CAPABILITIES,
+                    description = "Check all built-in Jarvis AI system functions and live device readiness (API key, Accessibility phone control, microphone, storage, GitHub/self-update target, pending owner permissions). Always call this BEFORE saying something cannot be done.",
+                    properties = JSONObject().put(
+                        "requested_task",
+                        prop("STRING", "Optional description of the task the user asked for, to verify whether a built-in function supports it or what is missing.")
+                    ),
+                    required = emptyList()
+                )
+            )
             .put(
                 declaration(
                     name = TOOL_ANALYZE_UPLOADED_MEDIA,
@@ -146,6 +180,133 @@ object JarvisModelTools {
             )
             .put(
                 declaration(
+                    name = TOOL_OPEN_YOUTUBE,
+                    description = "Open YouTube app or verified safe mobile YouTube search for a requested topic or query after running website safety checks.",
+                    properties = JSONObject().put(
+                        "search_query",
+                        prop("STRING", "Optional YouTube search query or blank for YouTube home.")
+                    ),
+                    required = emptyList()
+                )
+            )
+            .put(
+                declaration(
+                    name = TOOL_CONTROL_PHONE,
+                    description = "Control the Android phone screen using JARVIS Accessibility Service: read the current screen, tap a button/text, type into an input field, scroll down, go back, go home, or open Accessibility settings.",
+                    properties = JSONObject()
+                        .put(
+                            "action",
+                            prop("STRING", "One of: read_screen, tap, type_text, scroll_down, back, home, open_accessibility_settings.")
+                        )
+                        .put(
+                            "target_text",
+                            prop("STRING", "Visible label or button text to tap or optional input field hint when typing.")
+                        )
+                        .put(
+                            "input_text",
+                            prop("STRING", "Text to type when action is type_text.")
+                        ),
+                    required = listOf("action")
+                )
+            )
+            .put(
+                declaration(
+                    name = TOOL_MANAGE_MEMORY,
+                    description = "Save, search, or forget persistent user facts, preferences, or instructions in Jarvis AI's long-term memory.",
+                    properties = JSONObject()
+                        .put(
+                            "action",
+                            prop("STRING", "One of: remember, search, forget, forget_all.")
+                        )
+                        .put(
+                            "content_or_query",
+                            prop("STRING", "Note/preference to remember, keyword to search, or topic to forget.")
+                        ),
+                    required = listOf("action")
+                )
+            )
+            .put(
+                declaration(
+                    name = TOOL_MANAGE_KNOWLEDGE_VAULT,
+                    description = "Search saved notes in the local Knowledge Vault, save a new learning/code note, or search verified official Kotlin/Android/programming/cybersecurity docs online.",
+                    properties = JSONObject()
+                        .put(
+                            "action",
+                            prop("STRING", "One of: search_notes, save_note, search_docs.")
+                        )
+                        .put(
+                            "query",
+                            prop("STRING", "Search query for notes or official docs.")
+                        )
+                        .put(
+                            "title",
+                            prop("STRING", "Title for save_note.")
+                        )
+                        .put(
+                            "topic",
+                            prop("STRING", "Topic category such as Kotlin, Cybersecurity, Python, or Android.")
+                        )
+                        .put(
+                            "summary",
+                            prop("STRING", "Explanation or summary text for save_note.")
+                        )
+                        .put(
+                            "code_snippet",
+                            prop("STRING", "Optional code snippet for save_note.")
+                        ),
+                    required = listOf("action")
+                )
+            )
+            .put(
+                declaration(
+                    name = TOOL_RUN_APP_DIAGNOSTICS,
+                    description = "Run a fast system diagnostic check on Jarvis AI (internet, API key, Accessibility, microphone, memory, and detected issues) and ask owner permission before applying any fix.",
+                    properties = JSONObject(),
+                    required = emptyList()
+                )
+            )
+            .put(
+                declaration(
+                    name = TOOL_MANAGE_BACKUPS,
+                    description = "Create a backup snapshot of Jarvis AI's code/state, list saved backups, or restore a saved backup.",
+                    properties = JSONObject()
+                        .put(
+                            "action",
+                            prop("STRING", "One of: create_backup, list_backups, restore_backup.")
+                        )
+                        .put(
+                            "label_or_id",
+                            prop("STRING", "Backup label for create_backup, or backup ID for restore_backup.")
+                        ),
+                    required = listOf("action")
+                )
+            )
+            .put(
+                declaration(
+                    name = TOOL_MANAGE_STORAGE_CLEANUP,
+                    description = "Scan device temp/cache files that can free storage space and request explicit owner permission before deleting any file.",
+                    properties = JSONObject()
+                        .put(
+                            "action",
+                            prop("STRING", "Use scan_storage to inspect device storage and list cleanable files.")
+                        ),
+                    required = emptyList()
+                )
+            )
+            .put(
+                declaration(
+                    name = TOOL_MANAGE_STUDY_SESSION,
+                    description = "Check status of autonomous coding/cybersecurity study, pause study, stop study, or list verified code self-updates.",
+                    properties = JSONObject()
+                        .put(
+                            "action",
+                            prop("STRING", "One of: status, pause, stop, list_verified_updates.")
+                        ),
+                    required = listOf("action")
+                )
+            )
+            .put(
+                declaration(
                     name = TOOL_SELF_UPDATE_APP,
                     description = "Update JARVIS AI's own Kotlin source files with a real feature or function edit after owner permission, followed by mandatory file read-back verification. Never claim an update succeeded unless verified=true.",
                     properties = JSONObject().put(
@@ -153,6 +314,18 @@ object JarvisModelTools {
                         prop("STRING", "Clear description of the new feature or function the owner asked to add to the app.")
                     ),
                     required = listOf("feature_request")
+                )
+            )
+            .put(
+                declaration(
+                    name = TOOL_RESPOND_TO_OWNER_PERMISSION,
+                    description = "Execute or cancel a pending permission-gated task once the owner says yes or no (pending self-update, bug fix, feature suggestion, file deletion, or coding/cybersecurity browser learning confirmation).",
+                    properties = JSONObject()
+                        .put(
+                            "decision",
+                            prop("STRING", "Either 'yes' to approve and execute, or 'no' to cancel.")
+                        ),
+                    required = listOf("decision")
                 )
             )
 
