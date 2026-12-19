@@ -2314,20 +2314,22 @@ class SelfMaintenanceEngine(
         }
 
         fun selectFastestFlashModels(verifiedModelId: String): List<String> {
+            val strongFirst = listOf(
+                "gemini-2.5-pro",
+                "gemini-2.5-flash"
+            )
             val baseFastOrder = listOf(
                 "gemini-2.5-flash-lite",
                 "gemini-3.5-flash-lite",
                 "gemini-2.0-flash-lite",
                 "gemini-2.0-flash",
-                "gemini-2.5-flash",
                 "gemini-4-hydrogen"
             )
             val clean = verifiedModelId.trim()
-            val isVerifiedFastLite = clean.isNotBlank() && "flash-lite" in clean.lowercase()
             return buildList {
-                if (isVerifiedFastLite) add(clean)
+                addAll(strongFirst)
                 addAll(baseFastOrder)
-                if (clean.isNotBlank() && "pro" !in clean.lowercase()) add(clean)
+                if (clean.isNotBlank()) add(clean)
             }.distinct()
         }
 
