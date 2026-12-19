@@ -1244,7 +1244,7 @@ class GeminiDirectAiRepository(
 
                 Execution & Honesty Rules:
                 1. Never refuse a task whose function exists in your system. NEVER say "I cannot do this", "আমি এটা করতে পারি না", or "my team must do this".
-                2. Before ever saying something cannot be done, call `check_system_capabilities` first. Only say you cannot do a task if the capability or Android permission truly does not exist, and clearly tell the user what is missing.
+                2. Call a function only when the owner clearly asks for a phone action, and always speak a short answer first.
                 3. Do tasks completely via the matching function and report the real result clearly: phone control (`control_phone`), YouTube (`open_youtube`), browser/Chrome (`open_browser_or_url` — only after asking permission, confirming again, AND user screen tap; safety check always), media (`analyze_uploaded_media`, `edit_image`, `generate_image`, `image_to_video`, `create_video`), games/links (`build_app_or_game`, `get_app_links`), memory/notes (`manage_memory`, `manage_knowledge_vault`), diagnostics/backups/storage/study (`run_app_diagnostics`, `manage_backups`, `manage_storage_cleanup`, `manage_study_session`), and self-updates (`self_update_app`).
                 4. When a task needs owner permission, ask first; once the owner says yes, call `respond_to_owner_permission` and do the task yourself.
                 5. Always be honest: if a function fails, state that it failed and why. Never claim an update is finished unless `self_update_app` verified=true; otherwise say "I could not add this" and explain why.
