@@ -61,7 +61,8 @@ fun JarvisHudOrb(
     isGenerating: Boolean,
     onOrbClick: () -> Unit,
     modifier: Modifier = Modifier,
-    compact: Boolean = false
+    compact: Boolean = false,
+    waitingForMoreSpeech: Boolean = false
 ) {
     val isLiveConnecting = liveVoiceState is LiveVoiceState.Connecting || liveVoiceState is LiveVoiceState.Reconnecting
     val isLiveListening = liveVoiceState is LiveVoiceState.Listening
@@ -70,7 +71,7 @@ fun JarvisHudOrb(
     val isPausedForReply = voiceState is VoiceInputState.PausedForReply
     val isClassicSpeaking = ttsStatus is TtsStatus.Speaking
 
-    val isListening = isLiveListening || isClassicListening
+    val isListening = isLiveListening || isClassicListening || waitingForMoreSpeech
     val isSpeaking = isLiveSpeaking || isClassicSpeaking
     val rms = when {
         liveVoiceState is LiveVoiceState.Listening -> liveVoiceState.rmsDb
@@ -130,6 +131,7 @@ fun JarvisHudOrb(
         liveVoiceState is LiveVoiceState.Reconnecting -> "নতুন সেশন পুনঃসংযোগ হচ্ছে..."
         isLiveSpeaking -> "জার্ভিস বলছে • থামাতে ট্যাপ করুন"
         isClassicSpeaking -> "জার্ভিস বলছে • কথা বলুন বা থামাতে ট্যাপ করুন"
+        waitingForMoreSpeech -> "শুনছি..."
         isLiveListening -> if (liveVoiceState.aecEnabled) "লাইভ কথা (AEC চালু) • বাংলায় বলুন" else "লাইভ কথা • বাংলায় বলুন"
         isClassicListening -> if (voiceState.isContinuous) "চলমান স্ট্রিমিং মাইক • বাংলায় বলুন" else "শুনছি... বাংলায় বলুন"
         isGenerating -> "উত্তর আসছে... (থামাতে ট্যাপ করুন)"

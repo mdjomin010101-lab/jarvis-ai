@@ -50,6 +50,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -142,6 +145,20 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
     val pendingAttachment by viewModel.pendingAttachment.collectAsStateWithLifecycle()
     val mediaActionMode by viewModel.mediaActionMode.collectAsStateWithLifecycle()
     val backgroundVoiceActive by viewModel.backgroundVoiceActive.collectAsStateWithLifecycle()
+    val isWaitingForMoreSpeech by viewModel.isWaitingForMoreSpeech.collectAsStateWithLifecycle()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                viewModel.clearWaitingForMoreSpeechIndicator()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val vaultQuery by viewModel.vaultSearchQuery.collectAsStateWithLifecycle()
     val selectedTopic by viewModel.selectedTopic.collectAsStateWithLifecycle()
@@ -606,6 +623,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                                 scope.launch { snackbarHostState.showSnackbar(msg) }
                             },
                             learningPermissionStep = learningPermissionStep,
+                            waitingForMoreSpeech = isWaitingForMoreSpeech,
                             onRespondLearningPermission = { approved, fromScreenTap ->
                                 viewModel.respondToLearningPermission(
                                     approved = approved,
@@ -713,6 +731,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             onToggleLiveVoice = { viewModel.setLiveVoiceMode(it) },
                             onSpeechRateChange = { viewModel.setSpeechRate(it) },
                             onVoiceSensitivityChange = { viewModel.setVoiceSensitivity(it) },
+                            onTogglePatientListening = { viewModel.setPatientListeningEnabled(it) },
                             onToggleAskOnline = { viewModel.setAskBeforeOnlineSearch(it) },
                             onToggleAskExternal = { viewModel.setAskBeforeExternalApp(it) },
                             onClearChatHistory = { viewModel.clearChatHistory() },

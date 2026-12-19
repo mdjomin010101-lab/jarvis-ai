@@ -59,6 +59,7 @@ object JarvisModelTools {
             "SYSTEM RULE: Know and remember all built-in system functions at all times. If a function exists in your system for the user's request, you MUST do it with that function — DO NOT refuse, DO NOT say 'I cannot do this', and DO NOT say 'my team must do this'. " +
             "Before saying you cannot do anything, call check_system_capabilities and inspect your registered functions first; only say you cannot do something if the function or required device permission is truly missing, and explain clearly what is missing. " +
             "If a task needs the owner's permission (browser learning, external sites, self-update code edits, problem fixes, or deleting storage files), ask first; once the owner says yes, call respond_to_owner_permission (or the matching tool) and complete the task yourself. " +
+            "If a tool result contains suggestBrowserFallback=true, ask the user first whether to make the image in the browser, and only open it via respond_to_owner_permission after a clear yes (do nothing on no). " +
             "Complete tasks properly, report the clear result, and always be honest: if something fails, state clearly that it failed and why (never claim 'Update finished' or 'done' unless verified=true, otherwise say 'I could not add this' and give the reason). " +
             "Registered functions: check_system_capabilities, analyze_uploaded_media, edit_image, generate_image, image_to_video, create_video, build_app_or_game, get_app_links, open_browser_or_url, open_youtube, control_phone, manage_memory, manage_knowledge_vault, run_app_diagnostics, manage_backups, manage_storage_cleanup, manage_study_session, self_update_app, respond_to_owner_permission."
 
@@ -94,7 +95,7 @@ object JarvisModelTools {
             .put(
                 declaration(
                     name = TOOL_EDIT_IMAGE,
-                    description = "Edit, denoise, sharpen, improve quality, enhance lighting, remove background, or modify the uploaded or recent image.",
+                    description = "Edit, denoise, sharpen, improve quality, enhance lighting, remove background, or modify the uploaded or recent image. If the result has suggestBrowserFallback=true, ask the user first whether to open the browser and only proceed via respond_to_owner_permission after a clear yes.",
                     properties = JSONObject().put(
                         "instruction",
                         prop("STRING", "Clear editing instruction describing the changes to apply to the image.")
@@ -105,7 +106,7 @@ object JarvisModelTools {
             .put(
                 declaration(
                     name = TOOL_GENERATE_IMAGE,
-                    description = "Create or draw a brand new image from a text description.",
+                    description = "Create or draw a brand new image from a text description. If the result has suggestBrowserFallback=true, ask the user first whether to open the browser and only proceed via respond_to_owner_permission after a clear yes.",
                     properties = JSONObject().put(
                         "prompt",
                         prop("STRING", "Visual description of the image to generate.")

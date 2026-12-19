@@ -78,6 +78,12 @@ class BanglaVoiceInputManager(
     @Volatile
     private var voiceSensitivity: Float = 0.75f
 
+    @Volatile
+    private var patientListeningEnabled: Boolean = true
+
+    private val _isWaitingForMoreSpeech = MutableStateFlow(false)
+    val isWaitingForMoreSpeech: StateFlow<Boolean> = _isWaitingForMoreSpeech.asStateFlow()
+
     private val turnSequence = AtomicLong(0L)
     private val turnConsumed = AtomicBoolean(false)
     private val activeTurnEndOfSpeechMs = AtomicLong(0L)
@@ -87,8 +93,32 @@ class BanglaVoiceInputManager(
     private var lastDispatchedNormalized: String = ""
     private var lastDispatchedAtMs: Long = 0L
 
+    private var pendingUnfinishedText: String = ""
+    private var pendingUnfinishedEosMs: Long = 0L
+    private var pendingUnfinishedTurnId: Long = 0L
+    private val pendingUnfinishedFlushRunnable = Runnable {
+        flushPendingUnfinishedText()
+    }
+
     fun setSensitivity(sensitivity: Float) {
         voiceSensitivity = sensitivity.coerceIn(0.1f, 1.0f)
+    }
+
+    fun setPatientListeningEnabled(enabled: Boolean) {
+        patientListeningEnabled = enabled
+        if (!enabled) {
+            clearWaitingForMoreSpeech()
+        }
+    }
+
+    fun clearWaitingForMoreSpeech() {
+        runOnMain {
+            mainHandler.removeCallbacks(pendingUnfinishedFlushRunnable)
+            pendingUnfinishedText = ""
+            pendingUnfinishedEosMs = 0L
+            pendingUnfinishedTurnId = 0L
+            _isWaitingForMoreSpeech.value = false
+        }
     }
 
     fun setBargeInHandler(
@@ -229,6 +259,11 @@ class BanglaVoiceInputManager(
             keepSessionAlive = false
             isPausedForAssistant = false
             mainHandler.removeCallbacks(restartRunnable)
+            mainHandler.removeCallbacks(pendingUnfinishedFlushRunnable)
+            pendingUnfinishedText = ""
+            pendingUnfinishedEosMs = 0L
+            pendingUnfinishedTurnId = 0L
+            _isWaitingForMoreSpeech.value = false
             cancelActiveEngineOnly()
             _state.value = VoiceInputState.Idle
         }
@@ -245,6 +280,11 @@ class BanglaVoiceInputManager(
             keepSessionAlive = false
             isPausedForAssistant = false
             mainHandler.removeCallbacks(restartRunnable)
+            mainHandler.removeCallbacks(pendingUnfinishedFlushRunnable)
+            pendingUnfinishedText = ""
+            pendingUnfinishedEosMs = 0L
+            pendingUnfinishedTurnId = 0L
+            _isWaitingForMoreSpeech.value = false
             try {
                 speechRecognizer?.cancel()
                 speechRecognizer?.destroy()
@@ -467,40 +507,43 @@ class BanglaVoiceInputManager(
                     return
                 }
 
-                val normalized = normalizeUtterance(text)
-                val isDuplicateWithinWindow = normalized.isNotBlank() &&
-                    normalized == lastDispatchedNormalized &&
-                    (now - lastDispatchedAtMs) < FINAL_DEBOUNCE_WINDOW_MS
-
-                if (text.isNotEmpty() && !isDuplicateWithinWindow) {
-                    lastDispatchedNormalized = normalized
-                    lastDispatchedAtMs = now
-                    VoiceTimingLogger.logStage(
-                        requestId = turnId,
-                        stage = "transcript_ready",
-                        deltaFromEndOfSpeechMs = (now - eosMs).coerceAtLeast(0L),
-                        detail = text.take(48)
-                    )
-
-                    if (isAssistantSpeakingProvider?.invoke() == true &&
-                        bargeInTriggeredForTurn.compareAndSet(false, true)
-                    ) {
-                        onBargeInCallback?.invoke(text)
-                    }
-
-                    onFinalTranscriptCallback?.invoke(
-                        VoiceFinalTranscript(
-                            requestId = turnId,
-                            text = text,
-                            endOfSpeechMs = eosMs,
-                            transcriptReadyMs = now
-                        )
-                    )
-
+                if (text.isEmpty()) {
                     rearmWarmIfContinuous()
-                } else {
-                    rearmWarmIfContinuous()
+                    return
                 }
+
+                val combinedText = if (pendingUnfinishedText.isNotEmpty()) {
+                    "$pendingUnfinishedText $text"
+                } else {
+                    text
+                }
+
+                if (patientListeningEnabled && isLikelyUnfinished(combinedText)) {
+                    mainHandler.removeCallbacks(pendingUnfinishedFlushRunnable)
+                    if (pendingUnfinishedText.isEmpty()) {
+                        pendingUnfinishedEosMs = eosMs
+                        pendingUnfinishedTurnId = turnId
+                    }
+                    pendingUnfinishedText = combinedText
+                    _isWaitingForMoreSpeech.value = true
+                    mainHandler.postDelayed(pendingUnfinishedFlushRunnable, UNFINISHED_WAIT_MS)
+                    if (keepSessionAlive && !isPausedForAssistant) {
+                        mainHandler.removeCallbacks(restartRunnable)
+                        mainHandler.post(restartRunnable)
+                    }
+                    return
+                }
+
+                mainHandler.removeCallbacks(pendingUnfinishedFlushRunnable)
+                val finalTurnId = if (pendingUnfinishedText.isNotEmpty() && pendingUnfinishedTurnId > 0L) pendingUnfinishedTurnId else turnId
+                val finalEosMs = if (pendingUnfinishedText.isNotEmpty() && pendingUnfinishedEosMs > 0L) pendingUnfinishedEosMs else eosMs
+                pendingUnfinishedText = ""
+                pendingUnfinishedEosMs = 0L
+                pendingUnfinishedTurnId = 0L
+                _isWaitingForMoreSpeech.value = false
+
+                dispatchFinalText(combinedText, finalTurnId, finalEosMs, now)
+                rearmWarmIfContinuous()
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
@@ -542,6 +585,57 @@ class BanglaVoiceInputManager(
         return recognizer
     }
 
+    private fun flushPendingUnfinishedText() {
+        val stored = pendingUnfinishedText
+        _isWaitingForMoreSpeech.value = false
+        if (stored.isEmpty()) return
+        val now = VoiceTimingLogger.nowMs()
+        val finalTurnId = pendingUnfinishedTurnId.takeIf { it > 0L } ?: turnSequence.get()
+        val finalEosMs = pendingUnfinishedEosMs.takeIf { it > 0L } ?: now
+        pendingUnfinishedText = ""
+        pendingUnfinishedEosMs = 0L
+        pendingUnfinishedTurnId = 0L
+        dispatchFinalText(stored, finalTurnId, finalEosMs, now)
+    }
+
+    private fun dispatchFinalText(finalText: String, turnId: Long, eosMs: Long, now: Long) {
+        if (finalText.isEmpty()) return
+        if (isLikelySelfEchoProvider?.invoke(finalText) == true) {
+            VoiceTimingLogger.logStage(turnId, "ignored_self_echo", detail = finalText.take(40))
+            return
+        }
+        val normalized = normalizeUtterance(finalText)
+        val isDuplicateWithinWindow = normalized.isNotBlank() &&
+            normalized == lastDispatchedNormalized &&
+            (now - lastDispatchedAtMs) < FINAL_DEBOUNCE_WINDOW_MS
+
+        if (!isDuplicateWithinWindow) {
+            lastDispatchedNormalized = normalized
+            lastDispatchedAtMs = now
+            VoiceTimingLogger.logStage(
+                requestId = turnId,
+                stage = "transcript_ready",
+                deltaFromEndOfSpeechMs = (now - eosMs).coerceAtLeast(0L),
+                detail = finalText.take(48)
+            )
+
+            if (isAssistantSpeakingProvider?.invoke() == true &&
+                bargeInTriggeredForTurn.compareAndSet(false, true)
+            ) {
+                onBargeInCallback?.invoke(finalText)
+            }
+
+            onFinalTranscriptCallback?.invoke(
+                VoiceFinalTranscript(
+                    requestId = turnId,
+                    text = finalText,
+                    endOfSpeechMs = eosMs,
+                    transcriptReadyMs = now
+                )
+            )
+        }
+    }
+
     private fun rearmWarmIfContinuous() {
         if (keepSessionAlive && continuousMode && !isPausedForAssistant) {
             mainHandler.removeCallbacks(restartRunnable)
@@ -562,12 +656,31 @@ class BanglaVoiceInputManager(
 
     companion object {
         private const val FINAL_DEBOUNCE_WINDOW_MS = 1400L
+        private const val UNFINISHED_WAIT_MS = 2500L
+
+        private val UNFINISHED_CONNECTORS = setOf(
+            "আর", "তো", "মানে", "কিন্তু", "এবং", "যে", "যদি", "তাহলে",
+            "কারণ", "বা", "আবার", "এরপর", "তারপর", "ওই", "এই", "যেটা"
+        )
+
+        fun isLikelyUnfinished(text: String): Boolean {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) return false
+            if (trimmed.endsWith("?") || trimmed.endsWith("।")) return false
+            if (trimmed.endsWith(",") || trimmed.endsWith("...") || trimmed.endsWith("…")) return true
+            val lastWord = trimmed
+                .split(Regex("\\s+"))
+                .lastOrNull()
+                ?.trim { !it.isLetterOrDigit() && it !in '\u0980'..'\u09FF' }
+                .orEmpty()
+            return lastWord in UNFINISHED_CONNECTORS
+        }
 
         internal fun computeVadSilenceWindowMs(sensitivity: Float): Pair<Long, Long> {
             val sens = sensitivity.coerceIn(0.1f, 1.0f)
-            // Always between 720ms and 960ms (0.7s - 1.0s) for crisp end-of-speech turnaround
-            val completeSilenceMs = (960L - ((sens - 0.1f) / 0.9f) * 240L).toLong().coerceIn(700L, 1000L)
-            val possibleSilenceMs = (completeSilenceMs - 100L).coerceIn(650L, 900L)
+            // Patient end-of-speech window: 2200ms to 3000ms (higher sensitivity = slightly shorter wait)
+            val completeSilenceMs = (3000L - ((sens - 0.1f) / 0.9f) * 800L).toLong().coerceIn(2200L, 3000L)
+            val possibleSilenceMs = (completeSilenceMs - 300L).coerceIn(1900L, 2700L)
             return completeSilenceMs to possibleSilenceMs
         }
 

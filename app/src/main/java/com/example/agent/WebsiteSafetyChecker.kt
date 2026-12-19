@@ -666,6 +666,14 @@ class WebsiteSafetyChecker(
         private const val MAX_PROBE_BODY_BYTES = 96 * 1024
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
+        // Owner-approved allowlist exempting these hosts (and their subdomains) from the login form check only.
+        val LOGIN_ALLOWED_HOSTS = listOf(
+            "perchance.org",
+            "raphael.app",
+            "aistudio.google.com",
+            "accounts.google.com"
+        )
+
         private val BYPASS_PHRASES = listOf(
             "do not check safety", "do not check this site", "do not check",
             "don't check safety", "don't check this site", "don't check",
@@ -864,35 +872,43 @@ class WebsiteSafetyChecker(
             }
 
             // 3. Check for login / password / personal details forms
-            val lowerHtml = rawBody.lowercase(Locale.US)
-            val hasPasswordField = Regex("<input[^>]+type\\s*=\\s*[\"']?password", RegexOption.IGNORE_CASE).containsMatchIn(lowerHtml) ||
-                Regex("<input[^>]+name\\s*=\\s*[\"']?(?:password|passwd|passcode|pin|otp|ssn|cvv|cardnumber)[\"']", RegexOption.IGNORE_CASE).containsMatchIn(lowerHtml)
-            val hasSensitiveForm = Regex("<form[^>]*>([\\s\\S]{0,2500})</form>", RegexOption.IGNORE_CASE).findAll(lowerHtml).any { m ->
-                val formBlock = m.groupValues[1]
-                ("password" in formBlock || "credit card" in formBlock || "card number" in formBlock ||
-                    "social security" in formBlock || "passport" in formBlock || "bank account" in formBlock ||
-                    ("email" in formBlock && ("sign in" in formBlock || "log in" in formBlock || "verify" in formBlock)))
+            // Owner-approved allowlist: exempts matching hosts/subdomains from the login form check only.
+            val normalizedHost = host.trim().lowercase(Locale.US).trimEnd('.')
+            val isLoginAllowedHost = LOGIN_ALLOWED_HOSTS.any { entry ->
+                normalizedHost == entry || normalizedHost.endsWith(".$entry")
             }
-            val lowerVisible = bodyWithoutCode.lowercase(Locale.US)
-            val hasLoginWallText = listOf(
-                "please sign in to continue",
-                "log in to view this page",
-                "enter your password to continue",
-                "verify your bank details",
-                "enter your credit card"
-            ).any { it in lowerVisible }
+            if (!isLoginAllowedHost) {
+                val lowerHtml = rawBody.lowercase(Locale.US)
+                val hasPasswordField = Regex("<input[^>]+type\\s*=\\s*[\"']?password", RegexOption.IGNORE_CASE).containsMatchIn(lowerHtml) ||
+                    Regex("<input[^>]+name\\s*=\\s*[\"']?(?:password|passwd|passcode|pin|otp|ssn|cvv|cardnumber)[\"']", RegexOption.IGNORE_CASE).containsMatchIn(lowerHtml)
+                val hasSensitiveForm = Regex("<form[^>]*>([\\s\\S]{0,2500})</form>", RegexOption.IGNORE_CASE).findAll(lowerHtml).any { m ->
+                    val formBlock = m.groupValues[1]
+                    ("password" in formBlock || "credit card" in formBlock || "card number" in formBlock ||
+                        "social security" in formBlock || "passport" in formBlock || "bank account" in formBlock ||
+                        ("email" in formBlock && ("sign in" in formBlock || "log in" in formBlock || "verify" in formBlock)))
+                }
+                val lowerVisible = bodyWithoutCode.lowercase(Locale.US)
+                val hasLoginWallText = listOf(
+                    "please sign in to continue",
+                    "log in to view this page",
+                    "enter your password to continue",
+                    "verify your bank details",
+                    "enter your credit card"
+                ).any { it in lowerVisible }
 
-            if (hasPasswordField || hasSensitiveForm || hasLoginWallText) {
-                return WebsiteSafetyResult(
-                    isSafe = false,
-                    checkedUrl = url,
-                    normalizedHost = host,
-                    reason = "Page asks for login, password, or personal details.",
-                    category = SafetyVerdictCategory.LOGIN_OR_PERSONAL_DETAILS
-                )
+                if (hasPasswordField || hasSensitiveForm || hasLoginWallText) {
+                    return WebsiteSafetyResult(
+                        isSafe = false,
+                        checkedUrl = url,
+                        normalizedHost = host,
+                        reason = "Page asks for login, password, or personal details.",
+                        category = SafetyVerdictCategory.LOGIN_OR_PERSONAL_DETAILS
+                    )
+                }
             }
 
             // 4. Check for forced download triggers inside HTML meta-refresh or script tags
+            val lowerHtml = rawBody.lowercase(Locale.US)
             val metaDownload = Regex("<meta[^>]+http-equiv\\s*=\\s*[\"']?refresh[\"']?[^>]+url\\s*=\\s*([^\"'>]+)", RegexOption.IGNORE_CASE)
                 .find(rawBody)?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
             if (metaDownload.isNotBlank() && DANGEROUS_DOWNLOAD_EXTENSIONS.any { metaDownload.trim().endsWith(it) }) {

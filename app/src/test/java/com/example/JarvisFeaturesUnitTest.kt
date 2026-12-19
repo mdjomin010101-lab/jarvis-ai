@@ -522,17 +522,32 @@ class JarvisFeaturesUnitTest {
     }
 
     @Test
-    fun `voice vad window stays within 700 to 1000ms and fast voice prioritizes lightest flash model`() {
+    fun `voice vad window stays within 2200 to 3000ms and fast voice prioritizes lightest flash model`() {
         listOf(0.1f, 0.5f, 0.75f, 1.0f).forEach { sens ->
             val (completeMs, possibleMs) = com.example.voice.BanglaVoiceInputManager.computeVadSilenceWindowMs(sens)
-            assertTrue("Expected complete silence in 700..1000ms for sens=$sens, got $completeMs", completeMs in 700L..1000L)
-            assertTrue("Expected possible silence in 650..900ms for sens=$sens, got $possibleMs", possibleMs in 650L..900L)
-            assertTrue(possibleMs <= completeMs)
+            assertTrue("Expected complete silence in 2200..3000ms for sens=$sens, got $completeMs", completeMs in 2200L..3000L)
+            assertTrue("Expected possible silence in 1900..2700ms for sens=$sens, got $possibleMs", possibleMs in 1900L..2700L)
+            assertEquals(completeMs - 300L, possibleMs)
         }
+        val (lowSensComplete, _) = com.example.voice.BanglaVoiceInputManager.computeVadSilenceWindowMs(0.1f)
+        val (highSensComplete, _) = com.example.voice.BanglaVoiceInputManager.computeVadSilenceWindowMs(1.0f)
+        assertTrue(highSensComplete < lowSensComplete)
 
         val voiceModels = GeminiDirectAiRepository.selectFastestVoiceModels("gemini-2.5-pro")
         assertTrue("Fast voice path must prefer flash-lite first", voiceModels.first().contains("flash-lite"))
         assertFalse("Fast voice path must exclude pro models", voiceModels.any { "pro" in it.lowercase() })
+    }
+
+    @Test
+    fun `isLikelyUnfinished detects connectors and trailing comma or ellipsis while excluding complete sentences and ki or na`() {
+        assertTrue(com.example.voice.BanglaVoiceInputManager.isLikelyUnfinished("আমি চাই আর"))
+        assertTrue(com.example.voice.BanglaVoiceInputManager.isLikelyUnfinished("আমি বলতে চাই মানে"))
+        assertFalse(com.example.voice.BanglaVoiceInputManager.isLikelyUnfinished("আমি কাল ঢাকা যাব।"))
+        assertFalse(com.example.voice.BanglaVoiceInputManager.isLikelyUnfinished("তুমি কেমন আছো?"))
+        assertTrue(com.example.voice.BanglaVoiceInputManager.isLikelyUnfinished("আমি বাজারে গিয়েছিলাম,"))
+        assertTrue(com.example.voice.BanglaVoiceInputManager.isLikelyUnfinished("আমি ভাবছি..."))
+        assertFalse(com.example.voice.BanglaVoiceInputManager.isLikelyUnfinished("তুমি যাবে কি"))
+        assertFalse(com.example.voice.BanglaVoiceInputManager.isLikelyUnfinished("আমি যাব না"))
     }
 
     private fun assertNotNull(value: Any?) {

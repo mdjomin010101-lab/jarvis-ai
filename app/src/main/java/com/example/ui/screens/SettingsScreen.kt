@@ -75,6 +75,7 @@ fun SettingsScreen(
     onToggleLiveVoice: (Boolean) -> Unit,
     onSpeechRateChange: (Float) -> Unit,
     onVoiceSensitivityChange: (Float) -> Unit = {},
+    onTogglePatientListening: (Boolean) -> Unit = {},
     onToggleAskOnline: (Boolean) -> Unit,
     onToggleAskExternal: (Boolean) -> Unit,
     onClearChatHistory: () -> Unit,
@@ -416,6 +417,12 @@ fun SettingsScreen(
                         title = "উত্তর আসার সাথে সাথে বাংলায় পড়ে শোনান",
                         checked = settings.autoSpeakReplies,
                         onCheckedChange = onToggleAutoSpeak
+                    )
+
+                    SettingSwitchRow(
+                        title = "ধৈর্য ধরে শোনা (অসমাপ্ত বাক্য শেষ করার জন্য ২.৫ সেকেন্ড অপেক্ষা করবে)",
+                        checked = settings.patientListeningEnabled,
+                        onCheckedChange = onTogglePatientListening
                     )
 
                     Column {

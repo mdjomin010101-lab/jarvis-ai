@@ -251,6 +251,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val _pendingDeleteFile = MutableStateFlow<CleanableFileItem?>(null)
     val pendingDeleteFile: StateFlow<CleanableFileItem?> = _pendingDeleteFile.asStateFlow()
 
+    private val _pendingImageBrowserFallback = MutableStateFlow(false)
+
     private val ignoredFilesForSession = mutableSetOf<String>()
     private var wasLiveActiveBeforeCall = false
 
@@ -389,6 +391,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     init {
         ttsManager.setSpeechRate(preferences.settings.value.speechRate)
         voiceInputManager.setSensitivity(preferences.settings.value.voiceSensitivity)
+        voiceInputManager.setPatientListeningEnabled(preferences.settings.value.patientListeningEnabled)
         ttsManager.externalAudioSuppressor = { isLiveChatActive() }
         ttsManager.setOnFirstAudioStartedListener { _, startedAtMs ->
             onTtsFirstAudioStarted(startedAtMs)
@@ -1773,7 +1776,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 .put("caption", media.captionText)
                         },
                         onFailure = { err ->
-                            JSONObject().put("ok", false).put("error", err.message ?: "Image editing failed.")
+                            _pendingImageBrowserFallback.value = true
+                            JSONObject()
+                                .put("ok", false)
+                                .put("error", err.message ?: "Image editing failed.")
+                                .put("suggestBrowserFallback", true)
+                                .put("message", "ছবি এপিআই দিয়ে বানানো যায়নি। ব্যবহারকারীকে জিজ্ঞেস করো, ব্রাউজারে গিয়ে বানাবে কি না।")
                         }
                     )
                 }
@@ -1805,7 +1813,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             .put("caption", media.captionText)
                     },
                     onFailure = { err ->
-                        JSONObject().put("ok", false).put("error", err.message ?: "Image generation failed.")
+                        _pendingImageBrowserFallback.value = true
+                        JSONObject()
+                            .put("ok", false)
+                            .put("error", err.message ?: "Image generation failed.")
+                            .put("suggestBrowserFallback", true)
+                            .put("message", "ছবি এপিআই দিয়ে বানানো যায়নি। ব্যবহারকারীকে জিজ্ঞেস করো, ব্রাউজারে গিয়ে বানাবে কি না।")
                     }
                 )
             }
@@ -2502,6 +2515,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             return JSONObject().put("ok", false).put("error", "Specify decision as 'yes' or 'no'.")
         }
 
+        if (_pendingImageBrowserFallback.value) {
+            _pendingImageBrowserFallback.value = false
+            return if (isYes) {
+                val res = requestOpenBrowserWithSafetyAndTap(
+                    urlOrQuery = IMAGE_FALLBACK_URL,
+                    fallbackCandidates = IMAGE_FALLBACK_URLS
+                )
+                if (!res.optBoolean("ok", false)) {
+                    postAssistantSystemNote("কোনো ছবি তৈরির সাইট নিরাপদে খোলা যায়নি।", speak = canUseLocalTts())
+                }
+                res.put("target", "image_browser_fallback")
+            } else {
+                JSONObject()
+                    .put("ok", true)
+                    .put("target", "image_browser_fallback")
+                    .put("approved", false)
+            }
+        }
+
         if (_learningPermissionStep.value != LearningPermissionStep.NONE) {
             respondToLearningPermission(approved = isYes, fromScreenTap = false)
             return JSONObject()
@@ -2662,13 +2694,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             .put("error", "No pending owner permission request is waiting right now.")
     }
 
-    private suspend fun requestOpenBrowserWithSafetyAndTap(urlOrQuery: String): JSONObject {
-        val primary = websiteSafetyChecker.normalizeInputToCandidateUrl(urlOrQuery)
-        val candidates = listOf(
-            primary,
-            "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(urlOrQuery.ifBlank { "programming" }, "UTF-8")}",
-            "https://developer.mozilla.org/en-US/search?q=${java.net.URLEncoder.encode(urlOrQuery.ifBlank { "programming" }, "UTF-8")}"
-        ).distinct()
+    private suspend fun requestOpenBrowserWithSafetyAndTap(
+        urlOrQuery: String,
+        fallbackCandidates: List<String>? = null
+    ): JSONObject {
+        val candidates = if (fallbackCandidates != null) {
+            fallbackCandidates.map { websiteSafetyChecker.normalizeInputToCandidateUrl(it) }.distinct()
+        } else {
+            val primary = websiteSafetyChecker.normalizeInputToCandidateUrl(urlOrQuery)
+            listOf(
+                primary,
+                "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(urlOrQuery.ifBlank { "programming" }, "UTF-8")}",
+                "https://developer.mozilla.org/en-US/search?q=${java.net.URLEncoder.encode(urlOrQuery.ifBlank { "programming" }, "UTF-8")}"
+            ).distinct()
+        }
 
         for (candidate in candidates) {
             val safety = websiteSafetyChecker.checkWebsiteBeforeOpening(candidate, "browsing")
@@ -2693,6 +2732,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     companion object {
         private const val VOICE_DUPLICATE_DEBOUNCE_MS = 1600L
+        const val IMAGE_FALLBACK_URL = "https://perchance.org/ai-text-to-image-generator"
+        val IMAGE_FALLBACK_URLS = listOf(
+            IMAGE_FALLBACK_URL,
+            "https://raphael.app/"
+        )
 
         fun isSpeculativeMatch(speculative: String, finalSpeech: String): Boolean {
             val stripPunct = Regex("[\\p{P}\\p{S}]")
@@ -2961,6 +3005,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         preferences.setVoiceSensitivity(sensitivity)
         voiceInputManager.setSensitivity(sensitivity)
     }
+    val isWaitingForMoreSpeech: StateFlow<Boolean> = voiceInputManager.isWaitingForMoreSpeech
+
+    fun setPatientListeningEnabled(enabled: Boolean) {
+        preferences.setPatientListeningEnabled(enabled)
+        voiceInputManager.setPatientListeningEnabled(enabled)
+    }
+
+    fun clearWaitingForMoreSpeechIndicator() {
+        voiceInputManager.clearWaitingForMoreSpeech()
+    }
     fun setAskBeforeOnlineSearch(enabled: Boolean) = preferences.setAskBeforeOnlineSearch(enabled)
     fun setAskBeforeExternalApp(enabled: Boolean) = preferences.setAskBeforeExternalApp(enabled)
 
@@ -3064,6 +3118,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (saveUserTurn) {
                 viewModelScope.launch { repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed)) }
             }
+        }
+
+        // 0a. Pending image-generation browser fallback confirmation
+        if (_pendingImageBrowserFallback.value) {
+            saveUserIfNeeded()
+            _pendingImageBrowserFallback.value = false
+            if (isYes) {
+                viewModelScope.launch {
+                    val res = requestOpenBrowserWithSafetyAndTap(
+                        urlOrQuery = IMAGE_FALLBACK_URL,
+                        fallbackCandidates = IMAGE_FALLBACK_URLS
+                    )
+                    if (!res.optBoolean("ok", false)) {
+                        postAssistantSystemNote("কোনো ছবি তৈরির সাইট নিরাপদে খোলা যায়নি।", speak = canUseLocalTts())
+                    }
+                }
+            }
+            return true
         }
 
         // 0. Three-step Browser/Chrome Learning permission (voice/text "yes" advances steps 1->2->screen-tap; NEVER opens without tap!)

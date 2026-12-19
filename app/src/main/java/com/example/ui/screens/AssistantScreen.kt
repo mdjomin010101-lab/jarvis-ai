@@ -131,6 +131,7 @@ fun AssistantScreen(
     onShowMessage: (String) -> Unit,
     learningPermissionStep: LearningPermissionStep = LearningPermissionStep.NONE,
     onRespondLearningPermission: (approved: Boolean, fromScreenTap: Boolean) -> Unit = { _, _ -> },
+    waitingForMoreSpeech: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -497,9 +498,33 @@ fun AssistantScreen(
                     ttsStatus = ttsStatus,
                     isGenerating = isGenerating,
                     compact = isCompactHeight,
+                    waitingForMoreSpeech = waitingForMoreSpeech,
                     onOrbClick = ::handleOrbOrMicClick,
                     modifier = if (isCompactHeight) Modifier.fillMaxWidth() else Modifier
                 )
+            }
+
+            AnimatedVisibility(visible = waitingForMoreSpeech) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier.testTag("waiting_more_speech_hint")
+                    ) {
+                        Text(
+                            text = "শুনছি...",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
 
             Box(

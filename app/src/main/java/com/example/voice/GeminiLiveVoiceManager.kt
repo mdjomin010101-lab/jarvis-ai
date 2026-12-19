@@ -965,21 +965,18 @@ class GeminiLiveVoiceManager(
             setupObj.put("tools", JarvisModelTools.buildGeminiToolsArray())
             setupObj.put("inputAudioTranscription", JSONObject())
             setupObj.put("outputAudioTranscription", JSONObject())
-            val endSensitivity = if (preferences.settings.value.voiceSensitivity >= 0.5f) {
-                "END_SENSITIVITY_LOW"
-            } else {
-                "END_SENSITIVITY_HIGH"
-            }
             setupObj.put(
                 "realtimeInputConfig",
-                JSONObject().put(
-                    "automaticActivityDetection",
-                    JSONObject()
-                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
-                        .put("endOfSpeechSensitivity", endSensitivity)
-                        .put("prefixPaddingMs", 80)
-                        .put("silenceDurationMs", 1000)
-                )
+                JSONObject()
+                    .put(
+                        "automaticActivityDetection",
+                        JSONObject()
+                            .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                            .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+                            .put("prefixPaddingMs", 80)
+                            .put("silenceDurationMs", 2500)
+                    )
+                    .put("activityHandling", "NO_INTERRUPTION")
             )
             setupObj.put(
                 "contextWindowCompression",
@@ -1252,15 +1249,7 @@ class GeminiLiveVoiceManager(
 
                 // Voice barge-in when hardware AEC protects against self-echo; otherwise mute speaker bleed
                 if (isAssistantSpeaking.get()) {
-                    if (aecActive.get() && rmsLevel >= 12.0f) {
-                        consecutiveBargeInFrames++
-                        if (consecutiveBargeInFrames >= 15) {
-                            consecutiveBargeInFrames = 0
-                            interruptAssistantAndListen()
-                        }
-                    } else {
-                        consecutiveBargeInFrames = 0
-                    }
+                    consecutiveBargeInFrames = 0
                     continue
                 } else {
                     consecutiveBargeInFrames = 0
