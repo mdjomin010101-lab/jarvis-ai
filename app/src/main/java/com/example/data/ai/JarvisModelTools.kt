@@ -139,7 +139,7 @@ object JarvisModelTools {
             .put(
                 declaration(
                     name = TOOL_BUILD_APP_OR_GAME,
-                    description = "Build a playable single-file HTML5 web game or web app (like Snake, Tic-Tac-Toe, calculator, utility) and generate both its live play URL and download link.",
+                    description = "Build any web game or app, small to very large, including big multi-file 3D games with Three.js. ALWAYS call this tool when the user asks to make any game or app, including 3D and big games. Never say you cannot build a big or 3D game. Pass the full request as the prompt.",
                     properties = JSONObject().put(
                         "prompt",
                         prop("STRING", "Description of the game, website, or web app to build.")
