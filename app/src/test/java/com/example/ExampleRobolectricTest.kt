@@ -692,8 +692,9 @@ class ExampleRobolectricTest {
         assertEquals(0, genCfg.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
         assertTrue(setup.has("realtimeInputConfig"))
         val vad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
+        assertEquals("START_SENSITIVITY_LOW", vad.getString("startOfSpeechSensitivity"))
         assertEquals(80, vad.getInt("prefixPaddingMs"))
-        assertEquals(750, vad.getInt("silenceDurationMs"))
+        assertEquals(1000, vad.getInt("silenceDurationMs"))
         assertTrue(vad.getInt("silenceDurationMs") in 700..1000)
         val liveSys = setup.getJSONObject("systemInstruction")
             .getJSONArray("parts")
@@ -701,7 +702,7 @@ class ExampleRobolectricTest {
             .getString("text")
         assertTrue(liveSys.startsWith(com.example.data.ai.GeminiDirectAiRepository.PERMANENT_IDENTITY_BLOCK))
         assertTrue(liveSys.contains(com.example.data.ai.JarvisModelTools.TOOLS_SYSTEM_DIRECTIVE))
-        assertTrue(liveSys.contains("ultra-short"))
+        assertTrue(liveSys.contains("Speak like a warm, natural friend on a phone call."))
         liveManager.destroy()
     }
 

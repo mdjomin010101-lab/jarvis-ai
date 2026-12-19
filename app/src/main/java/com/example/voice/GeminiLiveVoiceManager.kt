@@ -975,10 +975,10 @@ class GeminiLiveVoiceManager(
                 JSONObject().put(
                     "automaticActivityDetection",
                     JSONObject()
-                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
                         .put("endOfSpeechSensitivity", endSensitivity)
                         .put("prefixPaddingMs", 80)
-                        .put("silenceDurationMs", 750)
+                        .put("silenceDurationMs", 1000)
                 )
             )
             setupObj.put(
@@ -1252,9 +1252,9 @@ class GeminiLiveVoiceManager(
 
                 // Voice barge-in when hardware AEC protects against self-echo; otherwise mute speaker bleed
                 if (isAssistantSpeaking.get()) {
-                    if (aecActive.get() && rmsLevel >= 8.5f) {
+                    if (aecActive.get() && rmsLevel >= 12.0f) {
                         consecutiveBargeInFrames++
-                        if (consecutiveBargeInFrames >= 5) {
+                        if (consecutiveBargeInFrames >= 15) {
                             consecutiveBargeInFrames = 0
                             interruptAssistantAndListen()
                         }
