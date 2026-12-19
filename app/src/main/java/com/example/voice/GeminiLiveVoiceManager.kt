@@ -14,6 +14,7 @@ import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
 import android.util.Base64
+import android.util.Log
 import com.example.data.ai.ChatAttachmentPayload
 import com.example.data.ai.GeminiDirectAiRepository
 import com.example.data.ai.GeminiMediaClient
@@ -367,6 +368,7 @@ class GeminiLiveVoiceManager(
 
         val activeTurn = currentServerTurnId.get()
         discardedTurnId.set(activeTurn)
+        currentServerTurnId.incrementAndGet()
 
         commitAccumulatedTurnTranscripts()
 
@@ -592,6 +594,8 @@ class GeminiLiveVoiceManager(
         root.optJSONObject("toolCall")?.let { toolCallObj ->
             val calls = toolCallObj.optJSONArray("functionCalls")
             if (calls != null && calls.length() > 0) {
+                val names = (0 until calls.length()).joinToString(",") { calls.optJSONObject(it)?.optString("name").orEmpty() }
+                Log.i("JarvisLiveDebug", "toolCall: [$names]")
                 executeLiveToolCalls(webSocket, calls)
             }
             return
@@ -634,7 +638,9 @@ class GeminiLiveVoiceManager(
 
         // Server interrupted signal
         if (serverContent.optBoolean("interrupted", false)) {
+            Log.i("JarvisLiveDebug", "interrupted")
             discardedTurnId.set(currentServerTurnId.get())
+            currentServerTurnId.incrementAndGet()
             while (audioQueue.tryReceive().isSuccess) {
                 // clear buffered chunks
             }
@@ -649,7 +655,6 @@ class GeminiLiveVoiceManager(
             turnFramesWritten.set(0L)
             isAssistantSpeaking.set(false)
             audioStreamEndSent.set(false)
-            currentServerTurnId.incrementAndGet()
             commitAccumulatedTurnTranscripts()
             _state.value = LiveVoiceState.Listening(
                 rmsDb = 0f,
@@ -688,12 +693,14 @@ class GeminiLiveVoiceManager(
 
         // Turn completed
         if (serverContent.optBoolean("turnComplete", false)) {
+            Log.i("JarvisLiveDebug", "turnComplete")
             val finishedTurnId = currentServerTurnId.getAndIncrement()
             firstAudioSentNs.set(0L)
             replyLatencyRecordedForTurn.set(false)
             commitAccumulatedTurnTranscripts()
 
-            if (finishedTurnId == discardedTurnId.get() || !isAssistantSpeaking.get()) {
+            val queuedFrames = turnFramesWritten.get()
+            if (finishedTurnId == discardedTurnId.get() || (!isAssistantSpeaking.get() && queuedFrames <= 0L)) {
                 isAssistantSpeaking.set(false)
                 audioStreamEndSent.set(false)
                 if (shouldStayActive.get()) {
@@ -705,7 +712,7 @@ class GeminiLiveVoiceManager(
                 }
             } else {
                 // Keep microphone muted until AudioTrack actually finishes playing all speaker audio!
-                waitForSpeakerDrainThenResumeMic(expectedTurnFrames = turnFramesWritten.get())
+                waitForSpeakerDrainThenResumeMic(expectedTurnFrames = queuedFrames)
             }
         }
     }
@@ -722,11 +729,6 @@ class GeminiLiveVoiceManager(
             drainWatcherJob?.cancel()
             turnHeadBase.set(readAudioTrackHead())
             turnFramesWritten.set(0L)
-            if (!audioStreamEndSent.getAndSet(true)) {
-                runCatching {
-                    activeWebSocket?.send("""{"realtimeInput":{"audioStreamEnd":true}}""")
-                }
-            }
             _state.value = LiveVoiceState.Speaking(
                 partialAssistantText = _liveAssistantTranscript.value
             )
@@ -764,14 +766,23 @@ class GeminiLiveVoiceManager(
     private fun waitForSpeakerDrainThenResumeMic(expectedTurnFrames: Long) {
         drainWatcherJob?.cancel()
         drainWatcherJob = scope.launch {
-            val headTarget = turnHeadBase.get() + expectedTurnFrames
-            val maxWaitMs = ((expectedTurnFrames * 1000L) / OUTPUT_SAMPLE_RATE) + 600L
+            var targetFrames = expectedTurnFrames
             val startedAt = System.currentTimeMillis()
+            var maxWaitMs = ((targetFrames * 1000L) / OUTPUT_SAMPLE_RATE) + 600L
 
             while (isActive && shouldStayActive.get() && isAssistantSpeaking.get()) {
+                val latestFrames = turnFramesWritten.get()
+                if (latestFrames > targetFrames) {
+                    targetFrames = latestFrames
+                    maxWaitMs = ((targetFrames * 1000L) / OUTPUT_SAMPLE_RATE) + 600L
+                }
+                val headTarget = turnHeadBase.get() + targetFrames
                 val headNow = readAudioTrackHead()
                 val elapsed = System.currentTimeMillis() - startedAt
-                if (headNow >= headTarget || elapsed >= maxWaitMs) {
+                if (headNow >= headTarget) {
+                    break
+                }
+                if (elapsed >= maxWaitMs + 3000L) {
                     break
                 }
                 delay(15L)
@@ -781,6 +792,21 @@ class GeminiLiveVoiceManager(
             delay(70L)
 
             if (isActive && shouldStayActive.get()) {
+                val finalTarget = turnHeadBase.get() + turnFramesWritten.get()
+                val elapsed = System.currentTimeMillis() - startedAt
+                if (readAudioTrackHead() < finalTarget && elapsed < maxWaitMs + 3000L) {
+                    while (isActive && shouldStayActive.get() && isAssistantSpeaking.get()) {
+                        val updatedTarget = turnHeadBase.get() + turnFramesWritten.get()
+                        if (readAudioTrackHead() >= updatedTarget ||
+                            System.currentTimeMillis() - startedAt >= maxWaitMs + 3000L
+                        ) {
+                            break
+                        }
+                        delay(15L)
+                    }
+                    delay(70L)
+                }
+                if (!isActive || !shouldStayActive.get()) return@launch
                 firstAudioSentNs.set(0L)
                 replyLatencyRecordedForTurn.set(false)
                 isAssistantSpeaking.set(false)
@@ -967,16 +993,14 @@ class GeminiLiveVoiceManager(
             setupObj.put("outputAudioTranscription", JSONObject())
             setupObj.put(
                 "realtimeInputConfig",
-                JSONObject()
-                    .put(
-                        "automaticActivityDetection",
-                        JSONObject()
-                            .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
-                            .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-                            .put("prefixPaddingMs", 80)
-                            .put("silenceDurationMs", 2500)
-                    )
-                    .put("activityHandling", "NO_INTERRUPTION")
+                JSONObject().put(
+                    "automaticActivityDetection",
+                    JSONObject()
+                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                        .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        .put("prefixPaddingMs", 80)
+                        .put("silenceDurationMs", 1000)
+                )
             )
             setupObj.put(
                 "contextWindowCompression",
