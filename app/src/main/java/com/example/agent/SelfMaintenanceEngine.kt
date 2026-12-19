@@ -373,6 +373,18 @@ private class LocalDirectoryCodeTarget(
             sandboxTarget.parentFile?.mkdirs()
             sandboxTarget.writeText(newContent, Charsets.UTF_8)
 
+            // 0. Mandatory pre-update safety, protected-path, corruption & delimiter validation
+            val preValidation = PreUpdateValidator.validatePatch(
+                relativePath = cleanRel,
+                originalContent = originalContent,
+                updatedContent = newContent
+            )
+            if (!preValidation.passed) {
+                return@withContext StagingCompileResult.SupportedAndFailed(
+                    "Pre-update validation blocked patch: ${preValidation.blockedReasons.joinToString("; ")}"
+                )
+            }
+
             // 1. Validate structure, duplicates & broken patterns on the isolated copy
             SelfMaintenanceEngine.validateKotlinCompilationSafety(originalContent, newContent)?.let { err ->
                 return@withContext StagingCompileResult.SupportedAndFailed("Isolated copy syntax check failed: $err")
@@ -418,8 +430,10 @@ private class LocalDirectoryCodeTarget(
             if (currentSha != preEditSha) {
                 throw IOException("ফাইলটি এর মধ্যে পরিবর্তিত হয়েছে (SHA mismatch); নিরাপদ থাকতে লেখা বাতিল করা হলো।")
             }
-            file.writeText(newContent, Charsets.UTF_8)
-            SelfMaintenanceEngine.sha256Hex(newContent)
+            AtomicChecksumFileWriter.writeAtomicallyWithVerification(
+                targetFile = file,
+                content = newContent
+            )
         }
     }
 
@@ -446,8 +460,11 @@ private class LocalDirectoryCodeTarget(
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val file = resolveSafeFile(modifiedPath)
-            file.writeText(preEditContent, Charsets.UTF_8)
-            "Restored local file $modifiedPath to pre-edit state."
+            AtomicChecksumFileWriter.writeAtomicallyWithVerification(
+                targetFile = file,
+                content = preEditContent
+            )
+            "Restored local file $modifiedPath to pre-edit state (checksum verified)."
         }
     }
 
@@ -508,8 +525,62 @@ class SelfMaintenanceEngine(
     private val backupsDir = File(appContext.filesDir, "jarvis_backups").apply { mkdirs() }
     private val sandboxParentDir = File(appContext.filesDir, "jarvis_staging").apply { mkdirs() }
     private val verifiedUpdatesFile = File(appContext.filesDir, VERIFIED_UPDATES_FILE)
+    val safetyPolicy: SelfMaintenanceSafetyPolicy = SelfMaintenanceSafetyPolicy()
+    val auditLog: MaintenanceAuditLog = MaintenanceAuditLog(
+        File(appContext.filesDir, "jarvis_maintenance_audit.jsonl")
+    )
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val timeFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+
+    fun classifyAndMatchPattern(problem: DetectedProblem): ClassifiedError {
+        val classified = ErrorClassifier.classify(problem, policy = safetyPolicy)
+        auditLog.append(
+            MaintenanceAuditEntry(
+                id = "audit_${System.currentTimeMillis()}_${problem.id.take(12)}",
+                timestampMs = System.currentTimeMillis(),
+                eventType = if (classified.matchedPlaybook != null) {
+                    AuditEventType.PATTERN_MATCHED
+                } else {
+                    AuditEventType.ERROR_DETECTED
+                },
+                targetFile = classified.suspectedModule,
+                patternId = classified.matchedPlaybook?.id.orEmpty(),
+                category = classified.category,
+                validationPassed = true,
+                testResult = "classification_confidence=${String.format(Locale.US, "%.2f", classified.confidence)}",
+                preSha256 = "",
+                postSha256 = "",
+                diffSummary = problem.title,
+                rolledBack = false,
+                notes = classified.matchedPlaybook?.remediationSummary ?: problem.simpleExplanation
+            )
+        )
+        return classified
+    }
+
+    fun evaluatePostPatchHealth(telemetry: PostPatchTelemetry): RollbackDecision {
+        val decision = PostPatchHealthMonitor.evaluate(telemetry, policy = safetyPolicy)
+        if (decision.shouldRollback) {
+            auditLog.append(
+                MaintenanceAuditEntry(
+                    id = "audit_rb_${System.currentTimeMillis()}",
+                    timestampMs = System.currentTimeMillis(),
+                    eventType = AuditEventType.ROLLBACK_TRIGGERED,
+                    targetFile = "",
+                    patternId = "",
+                    category = ErrorCategory.RUNTIME_EXCEPTION,
+                    validationPassed = false,
+                    testResult = "post_patch_health_failed",
+                    preSha256 = "",
+                    postSha256 = "",
+                    diffSummary = "",
+                    rolledBack = true,
+                    notes = decision.reason
+                )
+            )
+        }
+        return decision
+    }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -657,7 +728,7 @@ class SelfMaintenanceEngine(
         if (!approved) {
             _pendingProblemApproval.value = null
             _pendingProblemFix.value = null
-            diagnosticsMonitor.resolveProblem(cur.problem.id)
+            diagnosticsMonitor.resolveProblem(cur.problem.id, deleteCrashFile = false)
             memoryNotesManager.appendOwnerDecision("Fix problem (${cur.problem.title})", approved = false)
             return ProblemPermissionDecision.Cancelled("ঠিক আছে, আপনার অনুমতি ছাড়া সমস্যাটি ঠিক করার জন্য কোনো কোড পরিবর্তন করা হয়নি।")
         }
@@ -696,7 +767,7 @@ class SelfMaintenanceEngine(
         val problem = _pendingProblemFix.value ?: _pendingProblemApproval.value?.problem ?: return
         _pendingProblemFix.value = null
         _pendingProblemApproval.value = null
-        diagnosticsMonitor.resolveProblem(problem.id)
+        diagnosticsMonitor.resolveProblem(problem.id, deleteCrashFile = false)
         memoryNotesManager.appendOwnerDecision("Fix problem (${problem.title})", approved = false)
     }
 
@@ -1428,7 +1499,7 @@ class SelfMaintenanceEngine(
             Make a SMALL surgical edit inside ONLY `$targetPath` for the owner's request.
             RULES:
             1. Do NOT rewrite the whole file. Return ONLY minimal search-and-replace hunks adding real, compilable Kotlin code.
-            2. Do NOT add comments/TODOs alone — add complete, valid Kotlin functions/logic that actually perform the requested feature.
+            2. If the owner asks to ADD or CHANGE something, add complete valid Kotlin code that really does it (never comment-only or TODO edits). If the owner asks to REMOVE or DELETE a feature, function or setting, make "replace" empty or minimal AND remove every call or reference to it inside this same file so the file still compiles.
             3. Do NOT duplicate any existing function signature or invent nonexistent parameters/methods on other classes.
             4. Keep all safety/permission/memory/voice rules intact. Never hardcode secrets or auto-install APKs.
             5. Each "search" string MUST copy exact verbatim existing lines shown below (enough to match uniquely).
@@ -1789,25 +1860,31 @@ class SelfMaintenanceEngine(
     }
 
     private fun buildCompactFileContextForPrompt(fullContent: String, requestPrompt: String): String {
-        if (fullContent.length <= 36_000) return fullContent
-        val head = fullContent.take(11_000)
-        val tail = fullContent.takeLast(14_000)
+        if (fullContent.length <= 48_000) return fullContent
+        val head = fullContent.take(12_000)
+        val tail = fullContent.takeLast(16_000)
         val keywords = requestPrompt.lowercase()
             .split(Regex("[^a-z0-9_]+"))
             .filter { it.length >= 4 }
             .distinct()
-            .take(5)
+            .take(8)
         val midBuilder = StringBuilder()
-        val middle = fullContent.substring(11_000, fullContent.length - 14_000)
+        val middle = fullContent.substring(12_000, fullContent.length - 16_000)
+        val usedRanges = mutableListOf<IntRange>()
         for (kw in keywords) {
-            val idx = middle.indexOf(kw, ignoreCase = true)
-            if (idx >= 0) {
+            var searchFrom = 0
+            while (searchFrom < middle.length && midBuilder.length < 18_000) {
+                val idx = middle.indexOf(kw, startIndex = searchFrom, ignoreCase = true)
+                if (idx < 0) break
                 val start = (idx - 1200).coerceAtLeast(0)
                 val end = (idx + 2400).coerceAtMost(middle.length)
+                searchFrom = end
+                if (usedRanges.any { start <= it.last && end >= it.first }) continue
+                usedRanges.add(start..end)
                 midBuilder.append("\n// ... [section matching '$kw'] ...\n")
                 midBuilder.append(middle.substring(start, end))
-                if (midBuilder.length >= 8_000) break
             }
+            if (midBuilder.length >= 18_000) break
         }
         return buildString {
             append(head)
@@ -1840,7 +1917,56 @@ class SelfMaintenanceEngine(
             )
         }
 
+        val removalWords = listOf(
+            "remove", "delete", "মুছ", "রিমুভ", "ডিলিট", "সরাও", "সরাই", "সরিয়ে", "বাদ দাও", "বাদ দিয়ে"
+        )
+        val isRemovalRequest = removalWords.any { requestPrompt.lowercase().contains(it) }
         val normalizedReRead = normalizeWhitespaceLines(reReadFile.content)
+        if (isRemovalRequest) {
+            if (appliedEdits.isEmpty()) {
+                return ReadBackVerificationResult(
+                    verified = false,
+                    failureReason = "Removal verification failed: no applied edits were recorded for ${reReadFile.path}."
+                )
+            }
+            val removedExecLines = extractAddedExecutableLines(reReadFile.content, preEditFile.content)
+            if (removedExecLines.isEmpty()) {
+                return ReadBackVerificationResult(
+                    verified = false,
+                    failureReason = "Read-back found only comments/whitespace removed in ${reReadFile.path}; no executable code was deleted."
+                )
+            }
+            for (edit in appliedEdits) {
+                val normSearch = normalizeWhitespaceLines(edit.search)
+                if (edit.replace.isBlank()) {
+                    if (normSearch.isNotBlank() &&
+                        (reReadFile.content.contains(edit.search) || normalizedReRead.contains(normSearch))
+                    ) {
+                        return ReadBackVerificationResult(
+                            verified = false,
+                            failureReason = "Removal verification failed: target snippet is still present in ${reReadFile.path}."
+                        )
+                    }
+                } else {
+                    val normReplace = normalizeWhitespaceLines(edit.replace)
+                    if (!reReadFile.content.contains(edit.replace) &&
+                        !normalizedReRead.contains(normReplace)
+                    ) {
+                        return ReadBackVerificationResult(
+                            verified = false,
+                            failureReason = "Re-read of ${reReadFile.path} does not contain the updated removal hunk."
+                        )
+                    }
+                }
+            }
+            val removedSymbols = extractAddedKotlinSymbols(reReadFile.content, preEditFile.content)
+            val shown = removedSymbols.ifEmpty { removedExecLines.take(3).map { it.take(48) } }
+            return ReadBackVerificationResult(
+                verified = true,
+                verifiedSymbols = shown,
+                proofSummary = "Read-back verified removal of ${shown.joinToString(", ")} in ${reReadFile.path}"
+            )
+        }
         for (edit in appliedEdits) {
             val expected = edit.replace
             if (!reReadFile.content.contains(expected) &&
@@ -2206,16 +2332,7 @@ class SelfMaintenanceEngine(
         }
 
         fun applyThinkingOffConfig(modelId: String, genConfig: JSONObject) {
-            val lower = modelId.lowercase()
-            when {
-                lower.startsWith("gemini-2.5") -> {
-                    genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                }
-                lower.startsWith("gemini-3") -> {
-                    genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
-                }
-                // gemini-4-hydrogen and others omit thinkingConfig so unsupported MINIMAL errors never happen
-            }
+            GeminiDirectAiRepository.applySafeThinkingConfig(modelId, genConfig)
         }
 
         /**
@@ -2237,15 +2354,89 @@ class SelfMaintenanceEngine(
          * Cross-feature safety check run on an isolated sandbox copy before touching the live app:
          * ensures existing public functions removed from [modifiedRelPath] aren't still referenced by other files.
          */
+        private data class ScopedFunctionDecl(
+            val packageName: String,
+            val ownerType: String, // empty for top-level
+            val name: String,
+            val isInternal: Boolean
+        )
+
+        private fun extractAccessibleFunctionDecls(code: String): Set<ScopedFunctionDecl> {
+            val pkg = Regex("""^\s*package\s+([A-Za-z0-9_.]+)""", RegexOption.MULTILINE)
+                .find(code)?.groupValues?.getOrNull(1).orEmpty()
+            val funRegex = Regex("""^\s*((?:(?:private|internal|public|protected|override|suspend|inline|open|operator|infix|tailrec|external)\s+)*)fun\s+(?:<[^>]+>\s+)?(?:[A-Za-z0-9_.*<>?]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
+            val typeRegex = Regex("""^\s*(?:(?:private|internal|public|protected|sealed|data|open|abstract|enum|inner)\s+)*(?:class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)""")
+            val companionRegex = Regex("""^\s*(?:(?:private|internal|public|protected)\s+)*companion\s+object\b""")
+
+            val result = mutableSetOf<ScopedFunctionDecl>()
+            val scopeStack = mutableListOf<Pair<Int, String>>()
+            var pendingScope: String? = null
+            var braceDepth = 0
+            var inBlockComment = false
+
+            for (rawLine in code.lines()) {
+                val trimmed = rawLine.trim()
+                if (inBlockComment) {
+                    if ("*/" in trimmed) inBlockComment = false
+                    continue
+                }
+                if (trimmed.startsWith("/*")) {
+                    if ("*/" !in trimmed) inBlockComment = true
+                    continue
+                }
+                if (trimmed.startsWith("//")) continue
+
+                val typeMatch = typeRegex.find(trimmed)
+                if (typeMatch != null && !trimmed.contains("fun ")) {
+                    pendingScope = typeMatch.groupValues[1]
+                } else if (companionRegex.containsMatchIn(trimmed)) {
+                    pendingScope = "Companion"
+                }
+
+                val funMatch = funRegex.find(trimmed)
+                if (funMatch != null && braceDepth <= scopeStack.size + 1) {
+                    val modifiers = funMatch.groupValues[1]
+                    val fnName = funMatch.groupValues[2]
+                    val isPrivate = Regex("""\bprivate\b""").containsMatchIn(modifiers)
+                    if (!isPrivate) {
+                        val isInternal = Regex("""\binternal\b""").containsMatchIn(modifiers)
+                        val enclosing = scopeStack
+                            .map { it.second }
+                            .lastOrNull { it != "Companion" }
+                            .orEmpty()
+                        result.add(
+                            ScopedFunctionDecl(
+                                packageName = pkg,
+                                ownerType = enclosing,
+                                name = fnName,
+                                isInternal = isInternal
+                            )
+                        )
+                    }
+                }
+
+                val opens = trimmed.count { it == '{' }
+                val closes = trimmed.count { it == '}' }
+                if (opens > 0 && pendingScope != null) {
+                    scopeStack.add((braceDepth + 1) to pendingScope)
+                    pendingScope = null
+                }
+                braceDepth = (braceDepth + opens - closes).coerceAtLeast(0)
+                while (scopeStack.isNotEmpty() && braceDepth < scopeStack.last().first) {
+                    scopeStack.removeAt(scopeStack.lastIndex)
+                }
+            }
+            return result
+        }
+
         fun validateCrossFeatureRegressionOnSandbox(
             sandboxRoot: File,
             modifiedRelPath: String,
             originalContent: String,
             updatedContent: String
         ): String? {
-            val publicFunRegex = Regex("""\bfun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
-            val beforeFns = publicFunRegex.findAll(originalContent).map { it.groupValues[1] }.toSet()
-            val afterFns = publicFunRegex.findAll(updatedContent).map { it.groupValues[1] }.toSet()
+            val beforeFns = extractAccessibleFunctionDecls(originalContent)
+            val afterFns = extractAccessibleFunctionDecls(updatedContent)
             val removedFns = beforeFns - afterFns
             if (removedFns.isEmpty()) return null
 
@@ -2257,9 +2448,32 @@ class SelfMaintenanceEngine(
                     }.getOrDefault("")
                     if (rel == modifiedRelPath) return@forEach
                     val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+                    val otherPkg = Regex("""^\s*package\s+([A-Za-z0-9_.]+)""", RegexOption.MULTILINE)
+                        .find(text)?.groupValues?.getOrNull(1).orEmpty()
+
                     for (removed in removedFns) {
-                        if (Regex("""\b${Regex.escape(removed)}\s*\(""").containsMatchIn(text)) {
-                            return "Removing '$removed()' in $modifiedRelPath would break caller in $rel"
+                        val samePkg = removed.packageName.isNotBlank() && removed.packageName == otherPkg
+                        val referencesOwnerOrPkg = if (removed.ownerType.isBlank()) {
+                            samePkg || text.contains("import ${removed.packageName}.${removed.name}") ||
+                                text.contains("import ${removed.packageName}.*")
+                        } else {
+                            samePkg ||
+                                text.contains("import ${removed.packageName}.${removed.ownerType}") ||
+                                text.contains("import ${removed.packageName}.*") ||
+                                Regex("""\b${Regex.escape(removed.ownerType)}\b""").containsMatchIn(text)
+                        }
+                        if (!referencesOwnerOrPkg) continue
+
+                        // Match call sites (not declarations like `fun foo(`)
+                        val callRegex = Regex("""(?<!fun\s)\b${Regex.escape(removed.name)}\s*\(""")
+                        val hasCall = text.lines().any { line ->
+                            val t = line.trim()
+                            !t.startsWith("//") && !t.startsWith("*") && !t.startsWith("/*") &&
+                                callRegex.containsMatchIn(t)
+                        }
+                        if (hasCall) {
+                            val label = if (removed.ownerType.isNotBlank()) "${removed.ownerType}.${removed.name}()" else "${removed.name}()"
+                            return "Removing '$label' in $modifiedRelPath would break caller in $rel"
                         }
                     }
                 }

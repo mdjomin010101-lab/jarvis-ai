@@ -288,46 +288,41 @@ class AutonomousLearnerEngine(
     }
 
     fun selfUpdateToFixImageAndVideoEditing() {
+        val engine = selfCorrectionEngine
+        if (engine == null) {
+            val msg = "সেলফ-আপডেট ইঞ্জিন অনুপলব্ধ। কোনো কোড পরিবর্তন বা কনফিগারেশন রিফ্রেশ করা হয়নি।"
+            onProgressMessage?.invoke(msg)
+            onVoiceAnnouncementCallback?.invoke("Self-update engine is unavailable. No changes were made.")
+            return
+        }
         onProgressMessage?.invoke(
-            "ইমেজ জেনারেশন এবং ভিডিও এডিট সংক্রান্ত সমস্যা সমাধানের জন্য সেলফ-আপডেট এবং সিস্টেম রিকভারি শুরু হয়েছে।"
+            "ইমেজ জেনারেশন এবং ভিডিও এডিটিং সংক্রান্ত সমস্যা এখনো ঠিক করা হয়নি। কোনো কোড পরিবর্তন করতে আগে \"সিস্টেম চেক করো\" বলুন—আমি আসল কারণ খুঁজে আপনার অনুমতি চাইব।"
         )
         onVoiceAnnouncementCallback?.invoke(
-            "Initiating self-update and correction routine to resolve image generation and video editing issues."
+            "Image generation and video editing issues have not been changed yet. Run a system check and confirm twice before any self-update."
         )
-        val engine = selfCorrectionEngine
-        if (engine != null) {
-            scope.launch {
-                val outcome = engine.executeWithSelfCorrection(
-                    taskName = "Image Generation and Video Editing Self-Update",
-                    userGoal = "Fix image generation and video editing issues via autonomous system self-update",
-                    initialSignature = "self_update_media_fix_01",
-                    attemptTimeoutMs = 10_000L,
-                    initialAttempt = { CorrectionAttemptResult(false, "Media modules require self-update refresh") },
-                    buildAlternativeStrategies = { _, _ ->
-                        listOf(
-                            RecoveryStrategy(
-                                signature = "media_module_reinit",
-                                label = "reinitializing media generation and video processing pipelines"
-                                                ) {
-                        CorrectionAttemptResult(
-                            success = false,
-                            errorReason = "Media modules still need a real fix"
-                        )
-                    }
-                }
-                            }
+        scope.launch {
+            val outcome = engine.executeWithSelfCorrection(
+                taskName = "Image Generation and Video Editing Self-Update",
+                userGoal = "Check whether automated media self-update can run without owner permission",
+                initialSignature = "self_update_media_fix_01",
+                attemptTimeoutMs = 10_000L,
+                initialAttempt = {
+                    CorrectionAttemptResult<String>(
+                        success = false,
+                        errorReason = "Owner permission and real diagnostics are required before editing media code"
+                    )
+                },
+                buildAlternativeStrategies = { _, _ -> emptyList() }
+            )
+            if (outcome.recovered) {
+                onProgressMessage?.invoke("ইমেজ জেনারেশন এবং ভিডিও এডিটিং যাচাই সম্পন্ন হয়েছে।")
+            } else {
+                onProgressMessage?.invoke(
+                    "এখনো কোনো পরিবর্তন করা হয়নি। কারণ: ${outcome.likelyReason.ifBlank { outcome.lastError }}"
                 )
-                if (outcome.recovered) {
-                    onProgressMessage?.invoke("ইমেজ জেনারেশন এবং ভিডিও এডিটিংয়ের সমস্যা সফলভাবে সেলফ-আপডেটের মাধ্যমে ঠিক করা হয়েছে।")
-                    onVoiceAnnouncementCallback?.invoke("Image generation and video editing issues have been successfully resolved through self-update.")
-                } else {
-                    onProgressMessage?.invoke("সেলফ-আপডেট সম্পন্ন হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।")
-                }
             }
-        } else {
-            onProgressMessage?.invoke("সেলফ-আপডেট ইঞ্জিন সক্রিয় আছে। ইমেজ জেনারেশন ও ভিডিও এডিটিংয়ের কনফিগারেশন রিফ্রেশ করা হয়েছে।")
         }
-    
     }
 
     private fun runStudyLoop(openVerifiedBrowserOnStart: Boolean = false) {
@@ -476,12 +471,13 @@ class AutonomousLearnerEngine(
                                     summary = WebsiteSafetyChecker.sanitizeUntrustedWebContent(rawDoc.summary).ifBlank { rawDoc.summary }
                                 )
 
+                                val canonicalTopicTitle = doc.curatedTopicTitle.ifBlank { doc.title }
                                 if (learnedRegistry.isAlreadyLearned(
                                         rawUrl = doc.sourceUrl,
                                         codeSnippet = doc.codeSnippet,
                                         fallbackText = doc.title,
                                         language = language,
-                                        topicTitle = doc.title
+                                        topicTitle = canonicalTopicTitle
                                     )
                                 ) {
                                     learnedRegistry.advanceTopicOffset(language)
@@ -494,7 +490,7 @@ class AutonomousLearnerEngine(
                                     language = language,
                                     title = doc.title,
                                     fallbackText = doc.title,
-                                    topicTitle = doc.title
+                                    topicTitle = canonicalTopicTitle
                                 )
                                 if (!recorded) continue
 
@@ -685,32 +681,23 @@ class AutonomousLearnerEngine(
                 JarvisAccessibilityService.autonomousTaskActive = false
                 val errorMsg = e.localizedMessage ?: "স্বয়ংক্রিয় শেখার কাজ বন্ধ হয়ে গেছে।"
                 if (selfCorrectionEngine != null) {
-                    onProgressMessage?.invoke("ইমেজ জেনারেশন বা সিস্টেম ত্রুটি নিজে নিজেই ঠিক করার চেষ্টা চলছে...")
+                    onProgressMessage?.invoke("একটা ত্রুটি হয়েছে। এখনো কিছু ঠিক করা হয়নি। সিস্টেম চেক করো বললে আমি আসল সমস্যা খুঁজে আপনার অনুমতি চাইবো।")
+                    _state.value = AutonomousStudyState.Error(errorMsg)
                     scope.launch {
                         val correctionResult = selfCorrectionEngine.executeWithSelfCorrection(
-                            taskName = "Image Generation & Autonomous System Self-Update",
-                            userGoal = "Fix current image generation / system issue via self-update",
-                            initialSignature = "self_update_fix_issue",
+                            taskName = "Autonomous Study Error Diagnosis",
+                            userGoal = "Report actual study loop error without making unapproved code changes",
+                            initialSignature = "study_loop_error_report",
                             attemptTimeoutMs = 8000L,
-                            initialAttempt = { CorrectionAttemptResult(false, errorMsg) },
-                            buildAlternativeStrategies = { _, _ ->
-                                listOf(
-    RecoveryStrategy(
-        signature = "clear_cache_and_reinitialize",
-        label = "clearing cache and reinitializing system"
-    ) {
-        CorrectionAttemptResult(
-            success = true,
-            value = "System and image generation capability refreshed"
-        )
-    }
-)
+                            initialAttempt = {
+                                CorrectionAttemptResult<String>(success = false, errorReason = errorMsg)
+                            },
+                            buildAlternativeStrategies = { _, _ -> emptyList() }
                         )
-                        if (correctionResult.recovered) {
-                            onVoiceAnnouncementCallback?.invoke("Image generation and system issue successfully self-updated and fixed.")
-                            onProgressMessage?.invoke("সিস্টেম ও ইমেজ জেনারেশন সমস্যা সফলভাবে নিজে নিজেই ঠিক করা হয়েছে।")
-                        } else {
-                            _state.value = AutonomousStudyState.Error(errorMsg)
+                        if (!correctionResult.recovered) {
+                            onVoiceAnnouncementCallback?.invoke(
+                                "Study stopped because of an error. Nothing was changed yet. Say check system to diagnose it."
+                            )
                         }
                     }
                 } else {

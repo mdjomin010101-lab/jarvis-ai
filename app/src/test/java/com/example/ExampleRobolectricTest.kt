@@ -185,7 +185,7 @@ class ExampleRobolectricTest {
 
         val gen35 = JSONObject()
         SelfMaintenanceEngine.applyThinkingOffConfig("gemini-3.5-flash-lite", gen35)
-        assertEquals("MINIMAL", gen35.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+        assertFalse(gen35.has("thinkingConfig"))
     }
 
     @Test

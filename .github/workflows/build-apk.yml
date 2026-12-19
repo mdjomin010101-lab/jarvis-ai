@@ -44,14 +44,20 @@ jobs:
 
       - name: Build Debug APK
         run: |
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            TASK=":app:assembleDebug"
+          else
+            TASK=":app:compileDebugKotlin"
+          fi
           if [ -f "./gradlew" ]; then
             chmod +x gradlew
-            ./gradlew :app:assembleDebug --no-daemon
+            ./gradlew $TASK --no-daemon
           else
-            gradle :app:assembleDebug --no-daemon
+            gradle $TASK --no-daemon
           fi
 
       - name: Upload Jarvis AI APK
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         uses: actions/upload-artifact@v4
         with:
           name: jarvis-ai-apk

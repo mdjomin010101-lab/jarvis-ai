@@ -215,9 +215,23 @@ class WebProjectBuilder(
                     return@flow
                 }
             } catch (e: Exception) {
-                lastErrorMsg = GeminiDirectAiRepository.sanitizeKeyFromMessage(
-                    e.localizedMessage ?: "নেটওয়ার্ক ত্রুটির কারণে ওয়েব প্রজেক্ট তৈরি হয়নি।"
-                )
+                val isOfflineError = e is java.net.UnknownHostException ||
+                    e is java.net.ConnectException ||
+                    e is java.net.NoRouteToHostException
+                lastErrorMsg = when {
+                    isOfflineError ->
+                        "ইন্টারনেট সংযোগ নেই। আগে তৈরি করা গেম/অ্যাপগুলো অফলাইনেই লোকাল ক্যাশ থেকে চলবে।"
+                    e is java.net.SocketTimeoutException ->
+                        "সার্ভার থেকে সময়মতো উত্তর পাওয়া যায়নি। সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।"
+                    else ->
+                        GeminiDirectAiRepository.sanitizeKeyFromMessage(
+                            e.localizedMessage ?: "নেটওয়ার্ক ত্রুটির কারণে ওয়েব প্রজেক্ট তৈরি হয়নি।"
+                        )
+                }
+                if (isOfflineError) {
+                    emit(WebBuildEvent.Error(lastErrorMsg))
+                    return@flow
+                }
             }
         }
         emit(WebBuildEvent.Error(lastErrorMsg))

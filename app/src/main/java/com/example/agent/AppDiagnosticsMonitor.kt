@@ -9,6 +9,7 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 enum class ProblemSeverity(val rank: Int, val labelBn: String, val badgeText: String) {
     CRITICAL(4, "অতি জরুরি", "CRITICAL"),
@@ -182,8 +183,9 @@ class AppDiagnosticsMonitor(
                 timestampMs = now
             )
         )
+        val fp = computeFingerprint(title, loc.file, loc.function, loc.line)
         return reportProblem(
-            key = "runtime_${computeFingerprint(title, loc.file, loc.function, loc.line)}",
+            key = "runtime_$fp",
             title = title,
             simpleExplanation = simpleExplanation.ifBlank {
                 "${loc.formatLocation()} এ সমস্যা হয়েছে: ${analysis.realCauseBn}"
@@ -194,7 +196,8 @@ class AppDiagnosticsMonitor(
             suspectedLine = loc.line,
             severity = severity,
             rootCause = analysis.realCauseBn,
-            affectedFeatures = analysis.affectedFeatures
+            affectedFeatures = analysis.affectedFeatures,
+            fingerprint = fp
         )
     }
 
@@ -246,7 +249,7 @@ class AppDiagnosticsMonitor(
         val resolvedCause = rootCause.ifBlank { analysis.realCauseBn }
         val resolvedImpact = if (affectedFeatures.isNotEmpty()) affectedFeatures else analysis.affectedFeatures
         val resolvedFingerprint = fingerprint.ifBlank {
-            computeFingerprint(key.ifBlank { title }, resolvedFile, resolvedFn, resolvedLine)
+            computeFingerprint(title.ifBlank { key }, resolvedFile, resolvedFn, resolvedLine)
         }
 
         val problem = DetectedProblem(
@@ -271,19 +274,21 @@ class AppDiagnosticsMonitor(
         return problem
     }
 
-    fun resolveProblem(problemId: String) {
+    fun resolveProblem(problemId: String, deleteCrashFile: Boolean = true) {
         synchronized(lock) {
             val removed = _problems.value.firstOrNull { it.id == problemId }
             _problems.value = _problems.value.filterNot { it.id == problemId }
-            if (problemId.startsWith("crash_") && crashFile.exists()) {
-                runCatching { crashFile.delete() }
-            }
-            if (removed != null) {
-                val logs = loadErrorLogsInternal().filterNot {
-                    it.id == problemId ||
-                        computeFingerprint(it.title, it.file, it.function, it.line) == removed.fingerprint
+            if (deleteCrashFile) {
+                if (problemId.startsWith("crash_") && crashFile.exists()) {
+                    runCatching { crashFile.delete() }
                 }
-                saveErrorLogsInternal(logs)
+                if (removed != null) {
+                    val logs = loadErrorLogsInternal().filterNot {
+                        it.id == problemId ||
+                            computeFingerprint(it.title, it.file, it.function, it.line) == removed.fingerprint
+                    }
+                    saveErrorLogsInternal(logs)
+                }
             }
         }
     }
@@ -437,7 +442,7 @@ class AppDiagnosticsMonitor(
             val raw = _problems.value
             val remaining = raw.filter { prob ->
                 val fp = prob.fingerprint.ifBlank {
-                    computeFingerprint(prob.id, prob.suspectedFile, prob.suspectedFunction, prob.suspectedLine)
+                    computeFingerprint(prob.title.ifBlank { prob.id }, prob.suspectedFile, prob.suspectedFunction, prob.suspectedLine)
                 }
                 if (fp in fixedProblemFingerprints) {
                     skippedFixed++
@@ -550,19 +555,47 @@ class AppDiagnosticsMonitor(
         logcatReader?.let { reader ->
             return runCatching { reader().filter { it.isNotBlank() }.takeLast(25) }.getOrDefault(emptyList())
         }
+        var proc: Process? = null
         return runCatching {
-            val proc = ProcessBuilder("logcat", "-d", "-t", "150", "*:E")
+            val started = ProcessBuilder("logcat", "-d", "-t", "150", "*:E")
                 .redirectErrorStream(true)
                 .start()
-            val text = proc.inputStream.bufferedReader().use { it.readText() }
-            proc.destroy()
+            proc = started
+            val buffer = StringBuilder()
+            val readerThread = Thread {
+                runCatching {
+                    started.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        var count = 0
+                        while (count < 200) {
+                            val line = reader.readLine() ?: break
+                            synchronized(buffer) {
+                                if (buffer.length < 32_768) {
+                                    buffer.append(line).append('\n')
+                                }
+                            }
+                            count++
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            val finished = started.waitFor(3, TimeUnit.SECONDS)
+            if (!finished) {
+                started.destroyForcibly()
+            }
+            readerThread.join(500L)
+            val text = synchronized(buffer) { buffer.toString() }
             text.lines()
                 .filter { line ->
                     ("com.example" in line || "AndroidRuntime" in line || "FATAL" in line) &&
                         !line.contains("ProcessBuilder")
                 }
                 .takeLast(12)
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList()).also {
+            runCatching { proc?.destroyForcibly() }
+        }
     }
 
     private fun appendErrorLogInternal(entry: RuntimeErrorLogEntry) {

@@ -666,9 +666,9 @@ class GeminiLiveVoiceManager(
             if (parts != null && activeTurn != discardedTurnId.get()) {
                 for (i in 0 until parts.length()) {
                     val part = parts.optJSONObject(i) ?: continue
-                    val inlineData = part.optJSONObject("inlineData")
+                    val inlineData = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
                     if (inlineData != null) {
-                        val mime = inlineData.optString("mimeType", "")
+                        val mime = inlineData.optString("mimeType", inlineData.optString("mime_type", ""))
                         val dataB64 = inlineData.optString("data", "")
                         if (mime.startsWith("audio/") && dataB64.isNotBlank()) {
                             onIncomingModelAudioChunk(activeTurn, dataB64)
@@ -713,7 +713,8 @@ class GeminiLiveVoiceManager(
     private fun onIncomingModelAudioChunk(turnId: Int, dataB64: String) {
         if (turnId == discardedTurnId.get() || !shouldStayActive.get()) return
         val decodeStartNs = System.nanoTime()
-        val pcmBytes = runCatching { Base64.decode(dataB64, Base64.DEFAULT) }.getOrNull() ?: return
+        val cleanedB64 = GeminiMediaClient.stripDataUrlPrefix(dataB64).replace(Regex("\\s+"), "")
+        val pcmBytes = runCatching { Base64.decode(cleanedB64, Base64.DEFAULT) }.getOrNull() ?: return
         if (pcmBytes.isEmpty()) return
 
         // Mute microphone transmission BEFORE audio plays so JARVIS never hears himself
@@ -934,16 +935,9 @@ class GeminiLiveVoiceManager(
                 )
             )
 
+        val cleanModelId = modelId.trim().removePrefix("models/")
         if (!minimal) {
-            val lowerModel = modelId.lowercase()
-            when {
-                lowerModel.startsWith("gemini-3") -> {
-                    generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
-                }
-                lowerModel.startsWith("gemini-2.5") -> {
-                    generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                }
-            }
+            GeminiDirectAiRepository.applySafeThinkingConfig(cleanModelId, generationConfig)
         }
 
         val memorySuffix = memoryNotesProvider?.invoke().orEmpty().trim()
@@ -952,7 +946,7 @@ class GeminiLiveVoiceManager(
             .orEmpty()
 
         val setupObj = JSONObject()
-            .put("model", "models/$modelId")
+            .put("model", "models/$cleanModelId")
             .put("generationConfig", generationConfig)
             .put(
                 "systemInstruction",

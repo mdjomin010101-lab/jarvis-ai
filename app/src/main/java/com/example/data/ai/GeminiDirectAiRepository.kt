@@ -27,7 +27,8 @@ class GeminiDirectAiRepository(
     private val secureKeyStore: SecureKeyStore,
     private val preferences: AppPreferences,
     outputMediaDir: File? = null,
-    private val baseApiUrl: String = "https://generativelanguage.googleapis.com"
+    private val baseApiUrl: String = "https://generativelanguage.googleapis.com",
+    mediaRetryDelayMs: Long = 600L
 ) : AiRepository {
 
     private val client = OkHttpClient.Builder()
@@ -45,7 +46,9 @@ class GeminiDirectAiRepository(
     private val mediaClient = GeminiMediaClient(
         outputDir = outputMediaDir ?: File(System.getProperty("java.io.tmpdir"), "jarvis_generated_media"),
         preferences = preferences,
-        errorMapper = ::mapHttpErrorToBangla
+        errorMapper = ::mapHttpErrorToBangla,
+        baseApiUrl = baseApiUrl,
+        retryDelayMs = mediaRetryDelayMs
     )
 
     // Fixed image generation functionality and robust model fallback handling
@@ -89,8 +92,9 @@ class GeminiDirectAiRepository(
                 return@withContext Result.failure(err)
             }
 
+            val cleanBase = baseApiUrl.trimEnd('/')
             val request = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+                .url("$cleanBase/v1beta/models?pageSize=100")
                 .header("x-goog-api-key", apiKey)
                 .get()
                 .build()
@@ -274,7 +278,7 @@ class GeminiDirectAiRepository(
 
             val err = attemptResult.exceptionOrNull()
             if (err is ToolCallRequiresExecutionException) {
-                emit(AiStreamEvent.Error("ফункশন কল চালানো হচ্ছে..."))
+                emit(AiStreamEvent.Error("ফাংশন কল চালানো হচ্ছে..."))
                 return@flow
             }
             if (err is NonRetryableGeminiException) {
@@ -366,6 +370,7 @@ class GeminiDirectAiRepository(
         if (cachedImageModels.isEmpty() && preferences.settings.value.verifiedImageModelId.isBlank()) {
             verifyApiKeyAndDiscoverModels()
         }
+        ensureImageGenerationReady()
         val primaryAttempt = mediaClient.editOrGenerateImage(
             apiKey = apiKey,
             prompt = prompt,
@@ -375,11 +380,14 @@ class GeminiDirectAiRepository(
         )
         if (primaryAttempt.isSuccess) return primaryAttempt
 
-        val errMsg = primaryAttempt.exceptionOrNull()?.message.orEmpty()
-        val isAuthOrNetwork = errMsg.contains("HTTP 401") ||
+        val err = primaryAttempt.exceptionOrNull()
+        val errMsg = err?.message.orEmpty()
+        val skipModelRepair = err is SourceImageLoadException ||
+            errMsg.contains("HTTP 401") ||
             errMsg.contains("HTTP 403") ||
+            errMsg.contains("API Key সঠিক নয়") ||
             errMsg.contains("ইন্টারনেট")
-        if (!isAuthOrNetwork && diagnoseAndFixImageModel().isSuccess) {
+        if (!skipModelRepair && diagnoseAndFixImageModel().isSuccess) {
             return mediaClient.editOrGenerateImage(
                 apiKey = apiKey,
                 prompt = prompt,
@@ -542,8 +550,9 @@ class GeminiDirectAiRepository(
     private fun probeGeminiModelMetadata(apiKey: String, modelId: String): Result<Boolean> {
         val cleanId = modelId.trim().removePrefix("models/")
         if (cleanId.isBlank()) return Result.failure(IllegalArgumentException("Blank model id"))
+        val cleanBase = baseApiUrl.trimEnd('/')
         val req = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models/$cleanId")
+            .url("$cleanBase/v1beta/models/$cleanId")
             .header("x-goog-api-key", apiKey)
             .get()
             .build()
@@ -814,19 +823,6 @@ class GeminiDirectAiRepository(
             val content = candidates.getJSONObject(0).optJSONObject("content") ?: return null
             content.optJSONArray("parts")
         }.getOrNull()
-    }
-
-    private fun applySafeThinkingConfig(modelId: String, genConfig: JSONObject) {
-        val lower = modelId.lowercase()
-        when {
-            lower.startsWith("gemini-3") -> {
-                genConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
-            }
-            lower.startsWith("gemini-2.5") -> {
-                genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-            }
-            // gemini-4-hydrogen, gemini-2.0, and other models: omit thinkingConfig to avoid unsupported level errors
-        }
     }
 
     private data class DiscoveredFreeModels(
@@ -1215,10 +1211,11 @@ class GeminiDirectAiRepository(
         ): String = buildString {
             append(PERMANENT_IDENTITY_BLOCK)
             append("\nVoice fast-path rules: Answer in 1 to 2 short spoken sentences with zero filler, markdown, or code blocks. Match the user's language (natural spoken Bengali or concise English).")
+            append("\nSTRICT HONESTY: In this fast mode you have NO tools. You cannot update, add, remove, check, scan, diagnose or fix anything. NEVER say something is updated, checked, fixed, done, or that you are trying or working on it, unless it is listed in the active background tasks. If the owner asks for an update, feature change, system check or fix, reply in one sentence that the task has NOT started and ask them to say it clearly again, for example: নিজেকে আপডেট করো, অথবা সিস্টেম চেক করো। Never invent results.")
             if (activeBackgroundTasks.isNotEmpty()) {
                 append("\nActive background tasks running right now: ")
                 append(activeBackgroundTasks.joinToString(", "))
-                append(". If asked about task status, say briefly that you are still working on it; otherwise answer directly.")
+                append(". If asked about task status, only name these tasks and say their result is not known yet. Never claim progress or success.")
             }
             if (memoryHint.isNotBlank()) {
                 append("\nBrief memory: ")
@@ -1288,6 +1285,14 @@ class GeminiDirectAiRepository(
                     append("\n[End Memory Notes]")
                 }
             }
+        }
+
+        fun applySafeThinkingConfig(modelId: String, genConfig: JSONObject) {
+            val lower = modelId.lowercase()
+            if (lower.startsWith("gemini-2.5")) {
+                genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+            // gemini-3*, gemini-4-hydrogen, gemini-2.0, and others: omit thinkingConfig to avoid unsupported thinkingLevel/MINIMAL HTTP 400 errors
         }
 
         fun sanitizeKeyFromMessage(raw: String): String {

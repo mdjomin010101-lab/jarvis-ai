@@ -29,14 +29,19 @@ import com.example.agent.LearningPermissionGate
 import com.example.agent.LearningPermissionStep
 import com.example.agent.MaintenanceStatus
 import com.example.agent.MemoryNotesManager
+import com.example.agent.PendingProblemFixRequest
 import com.example.agent.PendingUpdateRequest
 import com.example.agent.PhoneActionResult
 import com.example.agent.PhoneControlBridge
+import com.example.agent.PreUpdateDiagnosticReport
+import com.example.agent.ProblemPermissionDecision
 import com.example.agent.RecoveryStrategy
 import com.example.agent.SelfCorrectionEngine
 import com.example.agent.SelfMaintenanceEngine
 import com.example.agent.StorageCleanupManager
 import com.example.agent.StorageStatus
+import com.example.agent.UpdatePermissionDecision
+import com.example.agent.VerifiedUpdateRecord
 import com.example.agent.WebBuildEvent
 import com.example.agent.WebProjectBuilder
 import com.example.agent.WebsiteSafetyChecker
@@ -142,7 +147,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val preferences = AppPreferences(application)
     private val secureKeyStore = SecureKeyStore(application)
     val websiteSafetyChecker = WebsiteSafetyChecker(application, secureKeyStore, preferences)
-    private val docSearchService = DocSearchService(websiteSafetyChecker)
+    private val offlineDocCache = com.example.data.local.OfflineDocCache(application)
+    private val docSearchService = DocSearchService(
+        websiteSafetyChecker = websiteSafetyChecker,
+        offlineCache = offlineDocCache,
+        isOnlineProvider = {
+            val cm = application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        }
+    )
     private val mediaAttachmentHelper = MediaAttachmentHelper(application)
     internal var aiRepository: AiRepository = GeminiDirectAiRepository(
         secureKeyStore = secureKeyStore,
@@ -205,8 +219,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val maintenanceStatus: StateFlow<MaintenanceStatus> = selfMaintenance.status
     val detectedProblems: StateFlow<List<DetectedProblem>> = diagnosticsMonitor.problems
     val pendingProblemFix: StateFlow<DetectedProblem?> = selfMaintenance.pendingProblemFix
+    val pendingProblemApproval: StateFlow<PendingProblemFixRequest?> = selfMaintenance.pendingProblemApproval
     val pendingSuggestion: StateFlow<FeatureSuggestion?> = selfMaintenance.pendingSuggestion
     val pendingUpdateApproval: StateFlow<PendingUpdateRequest?> = selfMaintenance.pendingUpdateApproval
+    val verifiedUpdates: StateFlow<List<VerifiedUpdateRecord>> = selfMaintenance.verifiedUpdates
+    val lastPreUpdateDiagnosis: StateFlow<PreUpdateDiagnosticReport?> = selfMaintenance.lastPreUpdateDiagnosis
     val maintenanceBackups: StateFlow<List<BackupRecord>> = selfMaintenance.backups
     val gitHubConfig: StateFlow<GitHubRepoConfig> = gitHubStore.config
 
@@ -730,7 +747,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (isHeavyBackgroundVoiceCommand(lower)) {
             val launched = dispatchVoiceCommandToBackground(cleanText, lower)
             if (launched) {
-                val ack = "Got it, I started that in the background. Feel free to keep talking anytime."
+                val ack = "কাজটা শুরু করেছি। এখনো শেষ হয়নি। শেষ হলে আসল ফলাফল জানাবো।"
                 speakFastImmediateNotice(
                     reqId = reqId,
                     eosMs = eosMs,
@@ -792,6 +809,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 aiRepository.streamFastVoiceReply(
                     userQuery = cleanText,
                     recentHistory = recentSnapshot,
+                    activeBackgroundTasks = runningTasks,
                     memoryHint = memHintSnapshot
                 ).collect { event ->
                     if (reqId != activeVoiceRequestId) return@collect
@@ -948,7 +966,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private fun dispatchVoiceCommandToBackground(cleanText: String, lower: String): Boolean {
         return when {
             isSelfUpdateIntent(lower) -> {
-                executeSelfUpdateDirectly(cleanText)
+                requestSelfUpdate(cleanText)
                 true
             }
             isBuildWebProjectIntent(lower) -> {
@@ -1049,7 +1067,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 .onFailure { err ->
-                    _snackbarMessage.value = err.message ?: "ফাইলটি যুক্ত করা যায়নি।"
+                    val msg = err.message ?: "ফাইলটি যুক্ত করা যায়নি।"
+                    _assistantError.value = msg
+                    _snackbarMessage.value = msg
                 }
         }
     }
@@ -1999,42 +2019,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
             JarvisModelTools.TOOL_SELF_UPDATE_APP -> {
                 val featureRequest = args.optString("feature_request", "").trim()
-                val explicitlyRequested = args.optBoolean("user_explicitly_requested", false)
                 if (featureRequest.isBlank()) {
                     JSONObject()
                         .put("ok", false)
                         .put("verified", false)
                         .put("error", "I could not add this: no feature description was provided.")
-                } else if (explicitlyRequested) {
-                    val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
-                        updateDescription = featureRequest,
-                        correctionEngine = selfCorrectionEngine
-                    )
-                    handleSelfUpdateOutcome(outcome)
-                    val finished = outcome.finalValue
-                    if (outcome.recovered && finished != null) {
-                        JSONObject()
-                            .put("ok", true)
-                            .put("verified", true)
-                            .put("targetFile", finished.targetFile)
-                            .put("summary", finished.simpleSummary)
-                            .put("buildUrl", finished.linkUrl)
-                            .put("message", "${finished.message}\n${finished.simpleSummary}")
-                    } else {
-                        JSONObject()
-                            .put("ok", false)
-                            .put("verified", false)
-                            .put("error", outcome.spokenMessage.ifBlank { outcome.lastError })
-                    }
                 } else {
                     requestSelfUpdate(featureRequest)
                     JSONObject()
                         .put("ok", true)
                         .put("verified", false)
                         .put("awaitingOwnerPermission", true)
+                        .put("confirmationStep", "1/2")
                         .put(
                             "message",
-                            "Update is NOT finished yet. Asked the owner for confirmation first. After 'yes', JARVIS will edit real source files and run read-back verification before saying 'Update finished.'."
+                            "Update has NOT started yet. A pre-update diagnostic scan was queued and JARVIS is waiting for TWO clear 'yes' confirmations (1/2 and 2/2) from the owner before editing any code."
                         )
                 }
             }
@@ -2532,43 +2531,64 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         val pendingProblem = pendingProblemFix.value
         if (pendingProblem != null) {
-            return if (!isYes) {
-                declineProblemFix()
-                JSONObject().put("ok", true).put("target", "problem_fix").put("approved", false)
-            } else if (pendingProblem.id == "accessibility_disabled") {
-                val backup = selfMaintenance.createBackupSnapshot("Before opening Accessibility settings").getOrNull()
-                diagnosticsMonitor.resolveProblem(pendingProblem.id)
-                selfMaintenance.clearPendingProblemFix()
-                memoryNotesManager.appendOwnerDecision("Fix problem (${pendingProblem.title})", approved = true)
-                memoryNotesManager.appendSelfUpdateLog(
-                    kind = "Bug Fix (${pendingProblem.title})",
-                    summary = "Opened Android Accessibility settings for owner.",
-                    backupRef = backup?.id.orEmpty(),
-                    outcome = "Fix finished."
-                )
-                phoneControlBridge.openAccessibilitySettings()
-                JSONObject()
-                    .put("ok", true)
-                    .put("target", "problem_fix")
-                    .put("message", "Opened Accessibility settings so the owner can enable JARVIS AI Phone Control.")
-            } else {
-                when (val res = selfMaintenance.executeApprovedProblemFix(pendingProblem)) {
-                    is MaintenanceStatus.Finished -> JSONObject()
+            selfMaintenance.queueProblemForPermission(pendingProblem)
+            return when (val decision = selfMaintenance.respondToProblemFixPermission(approved = isYes)) {
+                is ProblemPermissionDecision.Cancelled -> {
+                    _snackbarMessage.value = decision.message
+                    postAssistantSystemNote(decision.message, speak = false)
+                    JSONObject().put("ok", true).put("target", "problem_fix").put("approved", false)
+                }
+                is ProblemPermissionDecision.AlreadyFixed -> {
+                    _snackbarMessage.value = decision.message
+                    postAssistantSystemNote(decision.message, speak = false)
+                    JSONObject().put("ok", true).put("target", "problem_fix").put("alreadyFixed", true).put("message", decision.message)
+                }
+                is ProblemPermissionDecision.AskConfirmation -> {
+                    postAssistantSystemNote(decision.promptText, speak = canUseLocalTts())
+                    JSONObject()
                         .put("ok", true)
-                        .put("verified", true)
-                        .put("target", "problem_fix")
-                        .put("message", res.message)
-                        .put("summary", res.simpleSummary)
-                    is MaintenanceStatus.Failed -> JSONObject()
-                        .put("ok", false)
                         .put("verified", false)
                         .put("target", "problem_fix")
-                        .put("error", res.message)
-                    else -> JSONObject()
-                        .put("ok", false)
-                        .put("target", "problem_fix")
-                        .put("error", "Problem fix did not complete.")
+                        .put("confirmationStep", "2/2")
+                        .put("message", decision.promptText)
                 }
+                is ProblemPermissionDecision.ApprovedToFix -> {
+                    if (decision.problem.id == "accessibility_disabled") {
+                        val backup = selfMaintenance.createBackupSnapshot("Before opening Accessibility settings").getOrNull()
+                        diagnosticsMonitor.resolveProblem(decision.problem.id)
+                        memoryNotesManager.appendOwnerDecision("Fix problem (${decision.problem.title})", approved = true)
+                        memoryNotesManager.appendSelfUpdateLog(
+                            kind = "Bug Fix (${decision.problem.title})",
+                            summary = "Opened Android Accessibility settings for owner.",
+                            backupRef = backup?.id.orEmpty(),
+                            outcome = "Fix finished."
+                        )
+                        phoneControlBridge.openAccessibilitySettings()
+                        JSONObject()
+                            .put("ok", true)
+                            .put("target", "problem_fix")
+                            .put("message", "Opened Accessibility settings so the owner can enable JARVIS AI Phone Control.")
+                    } else {
+                        when (val res = selfMaintenance.executeApprovedProblemFix(decision.problem)) {
+                            is MaintenanceStatus.Finished -> JSONObject()
+                                .put("ok", true)
+                                .put("verified", true)
+                                .put("target", "problem_fix")
+                                .put("message", res.bengaliReport.ifBlank { res.message })
+                                .put("summary", res.simpleSummary)
+                            is MaintenanceStatus.Failed -> JSONObject()
+                                .put("ok", false)
+                                .put("verified", false)
+                                .put("target", "problem_fix")
+                                .put("error", res.bengaliReport.ifBlank { res.message })
+                            else -> JSONObject()
+                                .put("ok", false)
+                                .put("target", "problem_fix")
+                                .put("error", "Problem fix did not complete.")
+                        }
+                    }
+                }
+                ProblemPermissionDecision.NotHandled -> JSONObject().put("ok", false).put("error", "No pending problem fix.")
             }
         }
 
@@ -2578,12 +2598,42 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 declinePendingSuggestion()
                 JSONObject().put("ok", true).put("target", "feature_suggestion").put("approved", false)
             } else {
-                val accepted = selfMaintenance.acceptPendingSuggestionAndPrepareUpdate()
-                if (accepted == null) {
-                    JSONObject().put("ok", false).put("error", "No pending feature suggestion.")
-                } else {
+                val promptMsg = queueAcceptedSuggestionForSecondConfirmation()
+                    ?: return JSONObject().put("ok", false).put("error", "No pending feature suggestion.")
+                JSONObject()
+                    .put("ok", true)
+                    .put("verified", false)
+                    .put("target", "feature_suggestion")
+                    .put("confirmationStep", "2/2")
+                    .put("message", promptMsg)
+            }
+        }
+
+        val pendingUpdate = pendingUpdateApproval.value
+        if (pendingUpdate != null) {
+            return when (val decision = selfMaintenance.respondToPendingUpdatePermission(approved = isYes)) {
+                is UpdatePermissionDecision.Cancelled -> {
+                    _snackbarMessage.value = decision.message
+                    postAssistantSystemNote(decision.message, speak = false)
+                    JSONObject().put("ok", true).put("target", "self_update").put("approved", false)
+                }
+                is UpdatePermissionDecision.AlreadyFixed -> {
+                    _snackbarMessage.value = decision.message
+                    postAssistantSystemNote(decision.message, speak = false)
+                    JSONObject().put("ok", true).put("target", "self_update").put("alreadyFixed", true).put("message", decision.message)
+                }
+                is UpdatePermissionDecision.AskConfirmation -> {
+                    postAssistantSystemNote(decision.promptText, speak = canUseLocalTts())
+                    JSONObject()
+                        .put("ok", true)
+                        .put("verified", false)
+                        .put("target", "self_update")
+                        .put("confirmationStep", "2/2")
+                        .put("message", decision.promptText)
+                }
+                is UpdatePermissionDecision.ApprovedToRun -> {
                     val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
-                        updateDescription = "Add suggested feature: ${accepted.title} — ${accepted.simpleDescription}",
+                        updateDescription = decision.request.description,
                         correctionEngine = selfCorrectionEngine
                     )
                     handleSelfUpdateOutcome(outcome)
@@ -2592,45 +2642,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                     JSONObject()
                         .put("ok", verified)
                         .put("verified", verified)
-                        .put("target", "feature_suggestion")
+                        .put("target", "self_update")
                         .apply {
                             if (verified && finished != null) {
-                                put("message", finished.message)
+                                put("message", finished.bengaliReport.ifBlank { finished.message })
+                                put("summary", finished.simpleSummary)
                                 put("targetFile", finished.targetFile)
                             } else {
                                 put("error", outcome.lastError.ifBlank { outcome.spokenMessage })
                             }
                         }
                 }
-            }
-        }
-
-        val pendingUpdate = pendingUpdateApproval.value
-        if (pendingUpdate != null) {
-            return if (!isYes) {
-                declinePendingSelfUpdate()
-                JSONObject().put("ok", true).put("target", "self_update").put("approved", false)
-            } else {
-                val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
-                    updateDescription = pendingUpdate.description,
-                    correctionEngine = selfCorrectionEngine
-                )
-                handleSelfUpdateOutcome(outcome)
-                val finished = outcome.finalValue
-                val verified = finished != null && finished.targetFile.isNotBlank() && finished.verificationProof.isNotBlank()
-                JSONObject()
-                    .put("ok", verified)
-                    .put("verified", verified)
-                    .put("target", "self_update")
-                    .apply {
-                        if (verified && finished != null) {
-                            put("message", finished.message)
-                            put("summary", finished.simpleSummary)
-                            put("targetFile", finished.targetFile)
-                        } else {
-                            put("error", outcome.lastError.ifBlank { outcome.spokenMessage })
-                        }
-                    }
+                UpdatePermissionDecision.NotHandled -> JSONObject().put("ok", false).put("error", "No pending self-update.")
             }
         }
 
@@ -2775,8 +2798,28 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 result.onSuccess { items ->
                     _onlineResults.value = items
+                    if (items.any { it.fromOfflineCache }) {
+                        _snackbarMessage.value = "অফলাইন ক্যাশ থেকে সংরক্ষিত ফলাফল দেখানো হচ্ছে।"
+                    }
                 }.onFailure { err ->
-                    _onlineSearchError.value = err.localizedMessage ?: "অনলাইন ডকুমেন্টেশন সার্চ ব্যর্থ হয়েছে।"
+                    val localFallback = repository.findRelevantNotes(query, limit = 5).map { note ->
+                        DocSearchResult(
+                            title = note.title,
+                            topic = note.topic,
+                            summary = note.summary,
+                            codeSnippet = note.codeSnippet,
+                            sourceUrl = note.sourceUrl,
+                            sourceName = note.sourceName.ifBlank { "Local Vault" },
+                            fromOfflineCache = true
+                        )
+                    }
+                    if (localFallback.isNotEmpty()) {
+                        _onlineResults.value = localFallback
+                        _onlineSearchError.value = null
+                        _snackbarMessage.value = "ইন্টারনেট পাওয়া যায়নি — লোকাল নলেজ ভল্ট থেকে ${localFallback.size} টি নোট দেখানো হচ্ছে।"
+                    } else {
+                        _onlineSearchError.value = err.localizedMessage ?: "অনলাইন ডকুমেন্টেশন সার্চ ব্যর্থ হয়েছে।"
+                    }
                 }
             } finally {
                 _isSearchingOnline.value = false
@@ -2988,6 +3031,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private fun handlePendingOwnerApproval(rawText: String, saveUserTurn: Boolean): Boolean {
         val trimmed = rawText.trim()
         val lower = trimmed.lowercase()
+            .replace(Regex("[\\p{P}\\p{S}]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
 
         // Allow stopping even if waiting on permission prompts
         if (_learningPermissionStep.value != LearningPermissionStep.NONE && isStopCodingStudyIntent(lower)) {
@@ -3000,14 +3046,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         val isYes = lower in listOf(
             "yes", "y", "yeah", "yep", "sure", "ok", "okay", "yes i am sure", "yes please",
-            "হ্যাঁ", "হ্যা", "ডিলিট করো", "মুছে ফেলো", "ঠিক করো", "আপডেট করো", "যোগ করো", "শুরু করো"
+            "হ্যাঁ", "হ্যা", "জি", "জি হ্যাঁ", "হ্যাঁ করো", "হ্যাঁ ঠিক আছে", "অবশ্যই", "অনুমতি দিলাম",
+            "ডিলিট করো", "মুছে ফেলো", "ঠিক করো", "আপডেট করো", "যোগ করো", "শুরু করো"
         ) || lower == "yes delete it" || lower == "yes fix it" || lower == "yes add it" || lower == "yes update" ||
             lower.startsWith("yes,") || lower.startsWith("yes ")
         val isNo = lower in listOf(
             "no", "n", "nope", "nah", "cancel", "না", "রাখো", "ডিলিট কোরো না", "থাকুক", "দরকার নেই", "বাদ দাও", "না থাক"
         ) || lower.contains("don't delete") || lower.contains("do not delete") || lower.contains("don't add") ||
-            lower.startsWith("no,") || lower.startsWith("no ")
+            lower.contains("don't update") || lower.contains("do not update") ||
+            Regex("""(^|\s)না(\s|$)""").containsMatchIn(lower) ||
+            Regex("""(^|\s)no(\s|$)""").containsMatchIn(lower)
 
+        if (isYes && isNo) return false
         if (!isYes && !isNo) return false
 
         val saveUserIfNeeded: () -> Unit = {
@@ -3090,7 +3140,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 viewModelScope.launch { buildWebProjectInternal(trimmed, saveUserMessage = false) }
             }
             isSelfUpdateIntent(lower) -> {
-                executeSelfUpdateDirectly(trimmed)
+                requestSelfUpdate(trimmed)
             }
             isSuggestionCheckIntent(lower) -> {
                 checkFeatureSuggestionNow()
@@ -3264,6 +3314,26 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         return actionWord && targetWord
     }
 
+    private fun isBanglaSelfChangeIntent(lower: String): Boolean {
+        val questionPhrases = listOf(
+            "হয়েছে কি", "হয়েছে কি", "হয়েছে?", "হয়েছে?", "আছে কি", "আছে?",
+            "করেছ", "করেছো", "করেছে", "কিভাবে", "কীভাবে", "কেন ", "কোনো ",
+            "কী ", "কি যোগ", "কি আপডেট", "কোন ", "হলো কি", "হল কি"
+        )
+        if (questionPhrases.any { it in lower }) return false
+
+        val updateWords = listOf("আপডেট", "আপগ্রেড", "এডিট", "পরিবর্তন", "বদলাও", "চেঞ্জ")
+        val addWords = listOf("যোগ", "যুক্ত", "অ্যাড", "এড করো", "বানাও", "তৈরি করো")
+        val removeWords = listOf("মুছ", "মুছে", "রিমুভ", "ডিলিট", "সরিয়ে", "সরিয়ে", "সরাও", "সরাই", "বাদ দাও", "বাদ দিয়ে", "বাদ দিয়ে")
+        val featureWords = listOf("ফিচার", "ফাংশন", "সুবিধা", "অপশন", "সেটিং", "বাটন", "স্ক্রিন")
+        val selfWords = listOf("নিজেকে", "নিজের", "নিজে", "জার্ভিস", "তোমার", "অ্যাপ", "এপ")
+        val hasFeature = featureWords.any { it in lower }
+        val hasSelf = selfWords.any { it in lower }
+        return (updateWords.any { it in lower } && (hasSelf || hasFeature)) ||
+            (addWords.any { it in lower } && hasFeature && hasSelf) ||
+            (removeWords.any { it in lower } && hasFeature && hasSelf)
+    }
+
     private fun isSelfUpdateIntent(lower: String): Boolean {
         if ("what did you add" in lower || "what was added" in lower || "what new feature" in lower ||
             "কী যোগ" in lower || "কি যোগ" in lower || "কী আপডেট" in lower
@@ -3277,7 +3347,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
         val hasAddFeaturePattern = Regex("""\badd\b.*\b(feature|features|function|functions|capability)\b""").containsMatchIn(lower) ||
             Regex("""\badd\b.+\bto (the |my |your )?(app|jarvis)\b""").containsMatchIn(lower)
-        return hasAddFeaturePattern ||
+        return hasAddFeaturePattern || isBanglaSelfChangeIntent(lower) ||
             lower.contains("update yourself") ||
             lower.contains("update jarvis") ||
             lower.contains("upgrade yourself") ||
@@ -3342,7 +3412,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             lower.contains("any errors") ||
             lower.contains("সমস্যা দেখ") ||
             lower.contains("কোনো সমস্যা আছে") ||
-            lower.contains("সিস্টেম চেক")
+            lower.contains("সিস্টেম চেক") ||
+            lower.contains("চেক করো") ||
+            lower.contains("চেক কর") ||
+            lower.contains("সমস্যা আছে") ||
+            lower.contains("সমস্যা খুঁজ") ||
+            (lower.contains("ঠিক কর") && lower.contains("সমস্যা"))
     }
 
     private fun handleAutonomousOwnerCommand(text: String): Boolean {
@@ -3397,7 +3472,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch {
                 memoryNotesManager.appendOwnerInstruction(trimmed)
                 repository.saveMessage(ChatMessageEntity(role = "user", text = trimmed))
-                executeSelfUpdateDirectly(trimmed)
+                requestSelfUpdate(trimmed)
             }
             return true
         }
@@ -4128,45 +4203,77 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     // ---- Rule 7-10 Self-Updating, Feature Suggestions & Problem Fixing ----
 
     fun executeSelfUpdateDirectly(description: String) {
-        val clean = description.trim()
-        if (clean.isBlank()) return
-        if (maintenanceStatus.value is MaintenanceStatus.Working) {
-            val busyMsg = "A self-update is already in progress. Please wait for the current build to finish."
-            _snackbarMessage.value = busyMsg
-            postAssistantSystemNote(busyMsg, speak = false)
-            return
-        }
-        postAssistantSystemNote(
-            "Starting full self-update for \"$clean\": taking backup, updating code, pushing to GitHub, and waiting for the build to complete...",
-            speak = false
-        )
-        launchBackgroundTask("Self-Update") {
-            val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
-                updateDescription = clean,
-                correctionEngine = selfCorrectionEngine
-            )
-            handleSelfUpdateOutcome(outcome)
-        }
+        // Strict two-step permission policy: always run pre-update diagnosis and ask twice before any code change.
+        requestSelfUpdate(description)
     }
 
     fun requestSelfUpdate(description: String) {
         val clean = description.trim()
         if (clean.isBlank()) return
-        selfMaintenance.queueUpdateForPermission(clean, fromSuggestion = false)
-        postAssistantSystemNote(
-            "আমি নিজের প্রজেক্টের কোডে এই পরিবর্তনটি করার আগে বর্তমান ভার্সনের ব্যাকআপ নেব এবং শুধু নিজের অ্যাপের কোড আপডেট করব (ইনস্টল করব না): \"$clean\"। শুরু করতে \"yes\" (হ্যাঁ) বা বাতিল করতে \"no\" (না) বলুন।",
-            speak = false
+        if (maintenanceStatus.value is MaintenanceStatus.Working) {
+            val busyMsg = "একটি সেলফ-আপডেট ইতিমধ্যেই চলছে। বর্তমান বিল্ড শেষ হওয়া পর্যন্ত অপেক্ষা করুন।"
+            _snackbarMessage.value = busyMsg
+            postAssistantSystemNote(busyMsg, speak = false)
+            return
+        }
+        val app = getApplication<Application>()
+        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val netOk = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val micOk = ContextCompat.checkSelfPermission(
+            app,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val diagReport = diagnosticsMonitor.scanBeforeUpdate(
+            hasApiKey = hasApiKey.value,
+            isNetworkConnected = netOk,
+            isAccessibilityConnected = isAccessibilityConnected.value,
+            hasMicPermission = micOk,
+            isSpeechAvailable = voiceInputManager.isAvailable(),
+            memoryNotesBytes = memoryNotesManager.getFileSizeBytes(),
+            fixedProblemFingerprints = selfMaintenance.getFixedProblemFingerprints()
         )
+        selfMaintenance.queueUpdateForPermission(
+            description = clean,
+            fromSuggestion = false,
+            diagnosticReport = diagReport
+        )
+        val msg = buildString {
+            append("আপডেটের আগে ডায়াগনস্টিক স্ক্যান ও মূল কারণ বিশ্লেষণ সম্পন্ন হয়েছে:\n")
+            append(diagReport.summaryBn).append("\n\n")
+            if (diagReport.rootCauseBriefBn.isNotBlank()) {
+                append(diagReport.rootCauseBriefBn).append("\n\n")
+            }
+            append("পরিবর্তন: \"$clean\"\n")
+            append("প্রথমে ব্যাকআপ নেওয়া হবে, আলাদা কপিতে টেস্ট পাস করলে তবেই লাইভ কোডে যোগ হবে (নিজে ইনস্টল হবে না)।\n")
+            append("প্রথম অনুমতি (১/২): শুরু করতে \"Yes (হ্যাঁ)\" বা বাতিল করতে \"No (না)\" বলুন।")
+        }
+        postAssistantSystemNote(msg, speak = false)
     }
 
     fun confirmPendingSelfUpdate() {
-        val req = pendingUpdateApproval.value ?: return
-        launchBackgroundTask("Self-Update") {
-            val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
-                updateDescription = req.description,
-                correctionEngine = selfCorrectionEngine
-            )
-            handleSelfUpdateOutcome(outcome)
+        when (val decision = selfMaintenance.respondToPendingUpdatePermission(approved = true)) {
+            is UpdatePermissionDecision.AskConfirmation -> {
+                postAssistantSystemNote(decision.promptText, speak = canUseLocalTts())
+            }
+            is UpdatePermissionDecision.ApprovedToRun -> {
+                launchBackgroundTask("Self-Update") {
+                    val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
+                        updateDescription = decision.request.description,
+                        correctionEngine = selfCorrectionEngine
+                    )
+                    handleSelfUpdateOutcome(outcome)
+                }
+            }
+            is UpdatePermissionDecision.Cancelled -> {
+                _snackbarMessage.value = decision.message
+                postAssistantSystemNote(decision.message, speak = false)
+            }
+            is UpdatePermissionDecision.AlreadyFixed -> {
+                _snackbarMessage.value = decision.message
+                postAssistantSystemNote(decision.message, speak = false)
+            }
+            UpdatePermissionDecision.NotHandled -> Unit
         }
     }
 
@@ -4178,16 +4285,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         when {
             outcome.initialSucceededDirectly && reallyVerified && finished != null -> {
                 val linkPart = if (finished.linkUrl.isNotBlank()) "\n${finished.linkUrl}" else ""
-                val msg = "${finished.message}\n${finished.simpleSummary}$linkPart"
+                val reportText = finished.bengaliReport.ifBlank { "${finished.message}\n${finished.simpleSummary}" }
                 _snackbarMessage.value = finished.message
-                postAssistantSystemNote(msg, speak = canUseLocalTts())
+                postAssistantSystemNote("$reportText$linkPart", speak = canUseLocalTts())
             }
             outcome.recovered && reallyVerified && finished != null -> {
                 val linkPart = if (finished.linkUrl.isNotBlank()) "\n${finished.linkUrl}" else ""
-                val msg = "${outcome.spokenMessage}\n${finished.message}\n${finished.simpleSummary}$linkPart"
+                val reportText = finished.bengaliReport.ifBlank { "${outcome.spokenMessage}\n${finished.message}\n${finished.simpleSummary}" }
                 _snackbarMessage.value = finished.message
-                postAssistantSystemNote(msg, speak = false)
-                speakOutLoudAlways(outcome.spokenMessage)
+                postAssistantSystemNote("$reportText$linkPart", speak = false)
+                speakOutLoudAlways(outcome.spokenMessage.ifBlank { finished.message })
             }
             else -> {
                 val rawErr = outcome.spokenMessage.ifBlank { outcome.lastError.ifBlank { "Code verification did not pass." } }
@@ -4196,8 +4303,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     "I could not add this. $rawErr"
                 }
+                val latestFailedReport = (maintenanceStatus.value as? MaintenanceStatus.Failed)?.bengaliReport.orEmpty()
+                val shown = if (latestFailedReport.isNotBlank()) "$failMsg\n\n$latestFailedReport" else failMsg
                 _snackbarMessage.value = failMsg
-                postAssistantSystemNote(failMsg, speak = false)
+                postAssistantSystemNote(shown, speak = false)
                 speakOutLoudAlways(failMsg)
             }
         }
@@ -4219,23 +4328,28 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 postAssistantSystemNote(msg, speak = false)
             } else {
                 postAssistantSystemNote(
-                    "নতুন ফিচারের আইডিয়া — **${sug.title}**: ${sug.simpleDescription}\n\nShould I add this? (\"yes\" / \"no\")",
+                    "নতুন ফিচারের আইডিয়া — **${sug.title}**: ${sug.simpleDescription}\n\nপ্রথম অনুমতি (১/২): Should I add this? (\"yes\" / \"no\")",
                     speak = false
                 )
             }
         }
     }
 
-    fun acceptPendingSuggestion() {
-        val sug = selfMaintenance.acceptPendingSuggestionAndPrepareUpdate() ?: return
-        launchBackgroundTask("Self-Update") {
-            val desc = "Add suggested feature: ${sug.title} — ${sug.simpleDescription}"
-            val outcome = selfMaintenance.executeApprovedSelfUpdateWithRecovery(
-                updateDescription = desc,
-                correctionEngine = selfCorrectionEngine
-            )
-            handleSelfUpdateOutcome(outcome)
+    private fun queueAcceptedSuggestionForSecondConfirmation(): String? {
+        val sug = selfMaintenance.acceptPendingSuggestionAndPrepareUpdate() ?: return null
+        val desc = "Add suggested feature: ${sug.title} — ${sug.simpleDescription}"
+        selfMaintenance.queueUpdateForPermission(description = desc, fromSuggestion = true)
+        return when (val decision = selfMaintenance.respondToPendingUpdatePermission(approved = true)) {
+            is UpdatePermissionDecision.AskConfirmation -> {
+                postAssistantSystemNote(decision.promptText, speak = canUseLocalTts())
+                decision.promptText
+            }
+            else -> null
         }
+    }
+
+    fun acceptPendingSuggestion() {
+        queueAcceptedSuggestionForSecondConfirmation()
     }
 
     fun declinePendingSuggestion() {
@@ -4323,38 +4437,56 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun approveProblemFix(problem: DetectedProblem) {
-        launchBackgroundTask("Problem Auto-Fix") {
-            // Accessibility & missing API key are user-settings actions, not code bugs
-            if (problem.id == "accessibility_disabled") {
-                val backup = selfMaintenance.createBackupSnapshot("Before opening Accessibility settings").getOrNull()
-                diagnosticsMonitor.resolveProblem(problem.id)
-                selfMaintenance.clearPendingProblemFix()
-                memoryNotesManager.appendOwnerDecision("Fix problem (${problem.title})", approved = true)
-                memoryNotesManager.appendSelfUpdateLog(
-                    kind = "Bug Fix (${problem.title})",
-                    summary = "Opened Android Accessibility settings for owner.",
-                    backupRef = backup?.id.orEmpty(),
-                    outcome = "Fix finished."
-                )
-                phoneControlBridge.openAccessibilitySettings()
-                postAssistantSystemNote("Fix finished. Accessibility সেটিংস খুলে দিয়েছি—অনুগ্রহ করে JARVIS চালু করুন।", speak = false)
-                return@launchBackgroundTask
+        selfMaintenance.queueProblemForPermission(problem)
+        when (val decision = selfMaintenance.respondToProblemFixPermission(approved = true)) {
+            is ProblemPermissionDecision.AskConfirmation -> {
+                postAssistantSystemNote(decision.promptText, speak = canUseLocalTts())
             }
+            is ProblemPermissionDecision.AlreadyFixed -> {
+                _snackbarMessage.value = decision.message
+                postAssistantSystemNote(decision.message, speak = false)
+            }
+            is ProblemPermissionDecision.Cancelled -> {
+                _snackbarMessage.value = decision.message
+                postAssistantSystemNote(decision.message, speak = false)
+            }
+            is ProblemPermissionDecision.ApprovedToFix -> {
+                launchBackgroundTask("Problem Auto-Fix") {
+                    val approvedProb = decision.problem
+                    // Accessibility & missing API key are user-settings actions, not code bugs
+                    if (approvedProb.id == "accessibility_disabled") {
+                        val backup = selfMaintenance.createBackupSnapshot("Before opening Accessibility settings").getOrNull()
+                        diagnosticsMonitor.resolveProblem(approvedProb.id)
+                        memoryNotesManager.appendOwnerDecision("Fix problem (${approvedProb.title})", approved = true)
+                        memoryNotesManager.appendSelfUpdateLog(
+                            kind = "Bug Fix (${approvedProb.title})",
+                            summary = "Opened Android Accessibility settings for owner.",
+                            backupRef = backup?.id.orEmpty(),
+                            outcome = "Fix finished."
+                        )
+                        phoneControlBridge.openAccessibilitySettings()
+                        postAssistantSystemNote("Fix finished. Accessibility সেটিংস খুলে দিয়েছি—অনুগ্রহ করে JARVIS চালু করুন।", speak = false)
+                        return@launchBackgroundTask
+                    }
 
-            val result = selfMaintenance.executeApprovedProblemFix(problem)
-            when (result) {
-                is MaintenanceStatus.Finished -> {
-                    val linkPart = if (result.linkUrl.isNotBlank()) "\n${result.linkUrl}" else ""
-                    val msg = "${result.message}\n${result.simpleSummary}$linkPart"
-                    _snackbarMessage.value = result.message
-                    postAssistantSystemNote(msg, speak = canUseLocalTts())
+                    val result = selfMaintenance.executeApprovedProblemFix(approvedProb)
+                    when (result) {
+                        is MaintenanceStatus.Finished -> {
+                            val linkPart = if (result.linkUrl.isNotBlank()) "\n${result.linkUrl}" else ""
+                            val msg = result.bengaliReport.ifBlank { "${result.message}\n${result.simpleSummary}" } + linkPart
+                            _snackbarMessage.value = result.message
+                            postAssistantSystemNote(msg, speak = canUseLocalTts())
+                        }
+                        is MaintenanceStatus.Failed -> {
+                            val msg = result.bengaliReport.ifBlank { result.message }
+                            _snackbarMessage.value = result.message
+                            postAssistantSystemNote(msg, speak = false)
+                        }
+                        else -> Unit
+                    }
                 }
-                is MaintenanceStatus.Failed -> {
-                    _snackbarMessage.value = result.message
-                    postAssistantSystemNote(result.message, speak = false)
-                }
-                else -> Unit
             }
+            ProblemPermissionDecision.NotHandled -> Unit
         }
     }
 

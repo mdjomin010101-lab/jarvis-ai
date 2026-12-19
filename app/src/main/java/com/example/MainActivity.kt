@@ -59,6 +59,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.agent.LearningPermissionGate
 import com.example.agent.LearningPermissionStep
+import com.example.agent.TwoStepApprovalStage
 import com.example.ui.JarvisViewModel
 import com.example.ui.components.ExternalAppPermissionDialog
 import com.example.ui.components.OnlineSearchPermissionDialog
@@ -172,6 +173,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
     val maintenanceStatus by viewModel.maintenanceStatus.collectAsStateWithLifecycle()
     val detectedProblems by viewModel.detectedProblems.collectAsStateWithLifecycle()
     val pendingProblemFix by viewModel.pendingProblemFix.collectAsStateWithLifecycle()
+    val pendingProblemApproval by viewModel.pendingProblemApproval.collectAsStateWithLifecycle()
     val pendingSuggestion by viewModel.pendingSuggestion.collectAsStateWithLifecycle()
     val pendingUpdateApproval by viewModel.pendingUpdateApproval.collectAsStateWithLifecycle()
     val maintenanceBackups by viewModel.maintenanceBackups.collectAsStateWithLifecycle()
@@ -264,16 +266,30 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
         )
     }
 
-    // Rule 9: Explicit permission dialog before fixing any detected app problem
+    // Rule 9: Explicit two-step permission dialog before fixing any detected app problem
     if (pendingDeleteFile == null) {
         pendingProblemFix?.let { problem ->
+            val step = pendingProblemApproval?.confirmationStep ?: TwoStepApprovalStage.AWAITING_FIRST_YES
+            val isSecondStep = step == TwoStepApprovalStage.AWAITING_SECOND_YES
+            val stepBadge = if (isSecondStep) "২/২" else "১/২"
+            val rootBrief = pendingProblemApproval?.rootCauseBriefBn?.takeIf { it.isNotBlank() }
             AlertDialog(
                 onDismissRequest = { viewModel.declineProblemFix() },
-                title = { Text("সমস্যা পাওয়া গেছে: ${problem.title}") },
+                title = { Text("সমস্যা ফিক্সের অনুমতি ($stepBadge): ${problem.title}") },
                 text = {
                     Text(
-                        "${problem.simpleExplanation}\n\n" +
-                            "ঠিক করার আগে বর্তমান ভার্সনের ব্যাকআপ নেওয়া হবে এবং ফিক্স করার পর আমি নিজে ইনস্টল করব না। সমস্যাটি কি ঠিক করব?"
+                        buildString {
+                            append("[${problem.severity.labelBn}] স্থান: ${problem.locationSummary()}\n")
+                            append("${problem.simpleExplanation}\n")
+                            if (rootBrief != null) {
+                                append("\n$rootBrief\n")
+                            }
+                            if (isSecondStep) {
+                                append("\nদ্বিতীয় ও চূড়ান্ত অনুমতি: ব্যাকআপ রেখে আলাদা কপিতে টেস্ট করার পর সমস্যাটি ঠিক করব। নিশ্চিত?")
+                            } else {
+                                append("\nঠিক করার আগে বর্তমান ভার্সনের ব্যাকআপ নেওয়া হবে এবং ফিক্স করার পর আমি নিজে ইনস্টল করব না। সমস্যাটি কি ঠিক করব?")
+                            }
+                        }
                     )
                 },
                 confirmButton = {
@@ -281,7 +297,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                         onClick = { viewModel.approveProblemFix(problem) },
                         modifier = Modifier.testTag("confirm_fix_problem_yes")
                     ) {
-                        Text("Yes (ঠিক করো)")
+                        Text(if (isSecondStep) "Confirm Yes (২/২)" else "Yes (১/২)")
                     }
                 },
                 dismissButton = {
@@ -325,16 +341,30 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
         }
     }
 
-    // Rule 7 & 10: Explicit permission dialog before self-updating own app code
+    // Rule 7 & 10: Explicit two-step permission dialog before self-updating own app code
     if (pendingDeleteFile == null && pendingProblemFix == null && pendingSuggestion == null) {
         pendingUpdateApproval?.let { upd ->
+            val isSecondStep = upd.confirmationStep == TwoStepApprovalStage.AWAITING_SECOND_YES
+            val stepBadge = if (isSecondStep) "২/২" else "১/২"
             AlertDialog(
                 onDismissRequest = { viewModel.declinePendingSelfUpdate() },
-                title = { Text("নিজেকে আপডেট করার অনুমতি") },
+                title = { Text("নিজেকে আপডেট করার অনুমতি ($stepBadge)") },
                 text = {
                     Text(
-                        "পরিবর্তন: ${upd.description}\n\n" +
-                            "শুরু করার আগে বর্তমান ভার্সনের ব্যাকআপ রাখা হবে, শুধু নিজের প্রজেক্টের কোড আপডেট করে টেস্ট করা হবে, এবং কখনোই নিজে ইনস্টল করা হবে না। শুরু করব?"
+                        buildString {
+                            append("পরিবর্তন: ${upd.description}\n")
+                            if (upd.diagnosticSummaryBn.isNotBlank()) {
+                                append("\n${upd.diagnosticSummaryBn}\n")
+                            }
+                            if (upd.rootCauseBriefBn.isNotBlank()) {
+                                append("\n${upd.rootCauseBriefBn}\n")
+                            }
+                            if (isSecondStep) {
+                                append("\nদ্বিতীয় ও চূড়ান্ত অনুমতি: আগে ব্যাকআপ নিয়ে আলাদা কপিতে টেস্ট করে তারপর আপডেট করব। নিশ্চিত?")
+                            } else {
+                                append("\nশুরু করার আগে বর্তমান ভার্সনের ব্যাকআপ রাখা হবে, শুধু নিজের প্রজেক্টের কোড আপডেট করে টেস্ট করা হবে, এবং কখনোই নিজে ইনস্টল করা হবে না। শুরু করব?")
+                            }
+                        }
                     )
                 },
                 confirmButton = {
@@ -342,7 +372,7 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                         onClick = { viewModel.confirmPendingSelfUpdate() },
                         modifier = Modifier.testTag("confirm_self_update_yes")
                     ) {
-                        Text("Yes (শুরু করো)")
+                        Text(if (isSecondStep) "Confirm Yes (২/২)" else "Yes (১/২)")
                     }
                 },
                 dismissButton = {

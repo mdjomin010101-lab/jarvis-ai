@@ -2,6 +2,8 @@ package com.example.data.remote
 
 import com.example.agent.LearnedCodeRegistry
 import com.example.agent.WebsiteSafetyChecker
+import com.example.data.local.CachedDocItem
+import com.example.data.local.OfflineDocCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -19,7 +21,9 @@ data class DocSearchResult(
     val summary: String,
     val codeSnippet: String,
     val sourceUrl: String,
-    val sourceName: String
+    val sourceName: String,
+    val curatedTopicTitle: String = "",
+    val fromOfflineCache: Boolean = false
 )
 
 data class LanguageTopicSource(
@@ -37,7 +41,9 @@ sealed interface CodeDiscoveryOutcome {
 }
 
 class DocSearchService(
-    private val websiteSafetyChecker: WebsiteSafetyChecker? = null
+    private val websiteSafetyChecker: WebsiteSafetyChecker? = null,
+    private val offlineCache: OfflineDocCache? = null,
+    private val isOnlineProvider: () -> Boolean = { true }
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -204,6 +210,29 @@ class DocSearchService(
         val topics = MULTI_LANGUAGE_SOURCES.filter { it.language.equals(language, ignoreCase = true) }
         if (topics.isEmpty()) return@withContext CodeDiscoveryOutcome.Exhausted
 
+        if (!isOnlineProvider()) {
+            val cachedFallback = offlineCache
+                ?.findForLanguage(language, limit = 6, allowStale = true)
+                .orEmpty()
+                .map { it.toDocSearchResult(fromCache = true) }
+                .firstOrNull { doc ->
+                    doc.codeSnippet.length >= 18 &&
+                        !registry.isAlreadyLearned(
+                            rawUrl = doc.sourceUrl,
+                            codeSnippet = doc.codeSnippet,
+                            fallbackText = doc.title,
+                            language = language,
+                            topicTitle = doc.curatedTopicTitle.ifBlank { doc.title }
+                        )
+                }
+            return@withContext if (cachedFallback != null) {
+                registry.advanceTopicOffset(language)
+                CodeDiscoveryOutcome.Found(cachedFallback)
+            } else {
+                CodeDiscoveryOutcome.NetworkError("ইন্টারনেট সংযোগ নেই।")
+            }
+        }
+
         val startOffset = registry.getTopicOffset(language) % topics.size
         val rotatedTopics = topics.indices.map { topics[(startOffset + it) % topics.size] }
         var hadNetworkFailure = false
@@ -218,6 +247,7 @@ class DocSearchService(
                 val res = fetchDirectUrl(
                     rawUrl = url,
                     overrideTopic = topic.language,
+                    curatedTopicTitle = topic.topicTitle,
                     maxBytes = if (preferLowData) LOW_DATA_MAX_BYTES else STANDARD_MAX_BYTES,
                     onSiteSafetyVerdict = onSiteSafetyVerdict
                 )
@@ -228,11 +258,11 @@ class DocSearchService(
                             codeSnippet = doc.codeSnippet,
                             fallbackText = doc.title,
                             language = topic.language,
-                            topicTitle = doc.title
+                            topicTitle = topic.topicTitle
                         )
                     ) {
                         registry.advanceTopicOffset(language)
-                        return@withContext CodeDiscoveryOutcome.Found(doc)
+                        return@withContext CodeDiscoveryOutcome.Found(doc.copy(curatedTopicTitle = topic.topicTitle))
                     }
                 }.onFailure { err ->
                     hadNetworkFailure = true
@@ -259,7 +289,13 @@ class DocSearchService(
                 soRes.onSuccess { items ->
                     for (item in items) {
                         if (item.codeSnippet.length < 18 ||
-                            registry.isAlreadyLearned(item.sourceUrl, item.codeSnippet, item.title)
+                            registry.isAlreadyLearned(
+                                rawUrl = item.sourceUrl,
+                                codeSnippet = item.codeSnippet,
+                                fallbackText = item.title,
+                                language = topic.language,
+                                topicTitle = item.curatedTopicTitle.ifBlank { item.title }
+                            )
                         ) {
                             continue
                         }
@@ -288,7 +324,13 @@ class DocSearchService(
         ghRes.onSuccess { items ->
             for (item in items) {
                 if ((item.codeSnippet.length < 18 && item.summary.length < 40) ||
-                    registry.isAlreadyLearned(item.sourceUrl, item.codeSnippet, item.title)
+                    registry.isAlreadyLearned(
+                        rawUrl = item.sourceUrl,
+                        codeSnippet = item.codeSnippet,
+                        fallbackText = item.title,
+                        language = ghTopic.language,
+                        topicTitle = item.curatedTopicTitle.ifBlank { item.title }
+                    )
                 ) {
                     continue
                 }
@@ -303,7 +345,26 @@ class DocSearchService(
         }
 
         if (hadNetworkFailure) {
-            CodeDiscoveryOutcome.NetworkError(lastErrorMsg.ifBlank { "ইন্টারনেট সংযোগ পরীক্ষা করুন।" })
+            val cachedFallback = offlineCache
+                ?.findForLanguage(language, limit = 6, allowStale = true)
+                .orEmpty()
+                .map { it.toDocSearchResult(fromCache = true) }
+                .firstOrNull { doc ->
+                    doc.codeSnippet.length >= 18 &&
+                        !registry.isAlreadyLearned(
+                            rawUrl = doc.sourceUrl,
+                            codeSnippet = doc.codeSnippet,
+                            fallbackText = doc.title,
+                            language = language,
+                            topicTitle = doc.curatedTopicTitle.ifBlank { doc.title }
+                        )
+                }
+            if (cachedFallback != null) {
+                registry.advanceTopicOffset(language)
+                CodeDiscoveryOutcome.Found(cachedFallback)
+            } else {
+                CodeDiscoveryOutcome.NetworkError(lastErrorMsg.ifBlank { "ইন্টারনেট সংযোগ পরীক্ষা করুন।" })
+            }
         } else {
             CodeDiscoveryOutcome.Exhausted
         }
@@ -311,6 +372,8 @@ class DocSearchService(
 
     suspend fun searchOnlineDocs(
         query: String,
+        category: String? = null,
+        maxResults: Int = DEFAULT_MAX_RESULTS,
         onSiteSafetyVerdict: ((url: String, isSafe: Boolean, reason: String) -> Unit)? = null
     ): Result<List<DocSearchResult>> = withContext(Dispatchers.IO) {
         val trimmed = WebsiteSafetyChecker.stripBypassDirectivesFromQuery(query).trim()
@@ -318,24 +381,40 @@ class DocSearchService(
             return@withContext Result.failure(IllegalArgumentException("অনুসন্ধানের জন্য একটি বিষয় বা URL লিখুন।"))
         }
 
+        val normalizedCategory = category?.let(OfflineDocCache::normalizeCategoryAlias)?.takeIf { it.isNotBlank() }
+        val effectiveLimit = maxResults.coerceIn(1, 30)
+
         if (trimmed.startsWith("https://", ignoreCase = true) ||
             trimmed.startsWith("http://", ignoreCase = true)
         ) {
             return@withContext fetchDirectUrl(
                 rawUrl = trimmed,
+                overrideTopic = category?.takeIf { it.isNotBlank() },
                 onSiteSafetyVerdict = onSiteSafetyVerdict
             ).map { listOf(it) }
+        }
+
+        if (!isOnlineProvider()) {
+            val cachedResults = offlineCache?.getQuery(trimmed, allowStale = true, category = normalizedCategory)
+                ?.takeIf { it.isNotEmpty() }
+                ?: offlineCache?.findMatching(
+                    query = trimmed,
+                    limit = effectiveLimit,
+                    allowStale = true,
+                    category = normalizedCategory
+                ).orEmpty()
+            return@withContext if (cachedResults.isNotEmpty()) {
+                Result.success(cachedResults.take(effectiveLimit).map { it.toDocSearchResult(fromCache = true) })
+            } else {
+                Result.failure(IOException("ইন্টারনেট সংযোগ নেই এবং অফলাইন ক্যাশে কোনো ফলাফল পাওয়া যায়নি।"))
+            }
         }
 
         val combined = mutableListOf<DocSearchResult>()
         val errors = mutableListOf<String>()
 
         val lower = trimmed.lowercase()
-        val matchingOfficial = officialDocsCatalog.filter { entry ->
-            entry.keywords.any { kw -> lower.contains(kw) || kw.contains(lower) } ||
-                entry.title.lowercase().contains(lower) ||
-                entry.topic.lowercase().contains(lower)
-        }.take(2)
+        val matchingOfficial = filterOfficialCatalog(lower, normalizedCategory, effectiveLimit)
 
         for (entry in matchingOfficial) {
             fetchDirectUrl(
@@ -348,10 +427,20 @@ class DocSearchService(
                 .onFailure { errors.add("${entry.sourceName}: ${it.message}") }
         }
 
-        val inferredTag = inferStackOverflowTag(lower)
-        searchStackOverflow(trimmed, languageTag = inferredTag)
+        val inferredTag = normalizedCategory?.let(::categoryToStackOverflowTag) ?: inferStackOverflowTag(lower)
+        searchStackOverflow(
+            query = trimmed,
+            languageTag = inferredTag,
+            overrideTopic = category?.takeIf { it.isNotBlank() },
+            pageSize = effectiveLimit.coerceIn(5, 15)
+        )
             .onSuccess { items ->
                 for (item in items) {
+                    if (normalizedCategory != null &&
+                        OfflineDocCache.normalizeCategoryAlias(item.topic) != normalizedCategory
+                    ) {
+                        continue
+                    }
                     if (verifyUrlSafetyIfAvailable(item.sourceUrl, item.topic, onSiteSafetyVerdict)) {
                         combined.add(item)
                     }
@@ -359,12 +448,101 @@ class DocSearchService(
             }
             .onFailure { errors.add("StackOverflow: ${it.message}") }
 
-        if (combined.isEmpty()) {
-            val detail = errors.firstOrNull() ?: "কোনো ফলাফল পাওয়া যায়নি।"
-            Result.failure(IOException("অনলাইন ডকুমেন্টেশন পাওয়া যায়নি: $detail"))
+        val filtered = combined
+            .filter {
+                normalizedCategory == null ||
+                    OfflineDocCache.normalizeCategoryAlias(it.topic) == normalizedCategory
+            }
+            .distinctBy { OfflineDocCache.normalizeUrlKey(it.sourceUrl) }
+            .take(effectiveLimit)
+
+        if (filtered.isEmpty()) {
+            val cachedResults = offlineCache?.getQuery(trimmed, allowStale = true, category = normalizedCategory)
+                ?.takeIf { it.isNotEmpty() }
+                ?: offlineCache?.findMatching(
+                    query = trimmed,
+                    limit = effectiveLimit,
+                    allowStale = true,
+                    category = normalizedCategory
+                ).orEmpty()
+            if (cachedResults.isNotEmpty()) {
+                Result.success(cachedResults.take(effectiveLimit).map { it.toDocSearchResult(fromCache = true) })
+            } else {
+                val detail = errors.firstOrNull() ?: "কোনো ফলাফল পাওয়া যায়নি।"
+                Result.failure(IOException("অনলাইন ডকুমেন্টেশন পাওয়া যায়নি: $detail"))
+            }
         } else {
-            Result.success(combined.distinctBy { it.sourceUrl })
+            // Only cache unfiltered full query snapshots under the bare query key; category queries use scoped key
+            val cacheKey = if (normalizedCategory != null) "$trimmed [cat:$normalizedCategory]" else trimmed
+            offlineCache?.putQuery(cacheKey, filtered.map { it.toCachedItem() })
+            Result.success(filtered)
         }
+    }
+
+    internal fun filterOfficialCatalogUrls(query: String, category: String? = null, limit: Int = DEFAULT_MAX_RESULTS): List<String> {
+        val normCategory = category?.let(OfflineDocCache::normalizeCategoryAlias)?.takeIf { it.isNotBlank() }
+        return filterOfficialCatalog(query.trim().lowercase(), normCategory, limit).map { it.url }
+    }
+
+    private fun filterOfficialCatalog(
+        lowerQuery: String,
+        normalizedCategory: String?,
+        limit: Int
+    ): List<OfficialDocEntry> {
+        val queryTokens = lowerQuery
+            .split(Regex("[^a-z0-9+#]+"))
+            .filter { it.isNotBlank() }
+            .toSet()
+
+        return officialDocsCatalog
+            .filter { entry ->
+                normalizedCategory == null ||
+                    OfflineDocCache.normalizeCategoryAlias(entry.topic) == normalizedCategory
+            }
+            .map { entry ->
+                val titleLower = entry.title.lowercase()
+                val topicNorm = OfflineDocCache.normalizeCategoryAlias(entry.topic)
+                var score = 0
+                if (normalizedCategory != null && topicNorm == normalizedCategory) score += 2
+                for (kw in entry.keywords) {
+                    val kwLower = kw.lowercase()
+                    if (kwLower.contains(' ')) {
+                        if (lowerQuery.contains(kwLower)) score += 5
+                    } else if (kwLower in queryTokens) {
+                        score += 4
+                    } else if (kwLower.length >= 4 && queryTokens.any {
+                            it.length >= 4 && (
+                                it == "${kwLower}s" || kwLower == "${it}s" ||
+                                    it == "${kwLower}es" || kwLower == "${it}es" ||
+                                    (kwLower.length >= 6 && it.length >= 6 && (it.contains(kwLower) || kwLower.contains(it)))
+                                )
+                        }
+                    ) {
+                        score += 2
+                    }
+                }
+                if (queryTokens.any { tok -> tok.length >= 2 && containsWordToken(titleLower, tok) }) {
+                    score += 3
+                }
+                if (normalizedCategory == null && topicNorm in queryTokens) {
+                    score += 3
+                }
+                entry to score
+            }
+            .filter { (_, score) -> if (normalizedCategory != null && queryTokens.isEmpty()) score >= 2 else score >= 3 }
+            .sortedByDescending { it.second }
+            .take(limit)
+            .map { it.first }
+    }
+
+    private fun containsWordToken(haystack: String, token: String): Boolean {
+        val escaped = Regex.escape(token)
+        return Regex("(^|[^a-z0-9+#])$escaped([^a-z0-9+#]|$)").containsMatchIn(haystack)
+    }
+
+    private fun categoryToStackOverflowTag(normalizedCategory: String): String = when (normalizedCategory) {
+        "cybersecurity" -> "security"
+        else -> normalizedCategory
     }
 
     private suspend fun verifyUrlSafetyIfAvailable(
@@ -382,6 +560,7 @@ class DocSearchService(
         rawUrl: String,
         overrideTopic: String? = null,
         overrideSource: String? = null,
+        curatedTopicTitle: String = "",
         maxBytes: Int = STANDARD_MAX_BYTES,
         onSiteSafetyVerdict: ((url: String, isSafe: Boolean, reason: String) -> Unit)? = null
     ): Result<DocSearchResult> {
@@ -390,6 +569,13 @@ class DocSearchService(
         if (parsedUrl.scheme != "https") {
             onSiteSafetyVerdict?.invoke(rawUrl, false, "Address does not use HTTPS.")
             return Result.failure(IllegalArgumentException("নিরাপত্তার জন্য শুধুমাত্র HTTPS লিংক সমর্থিত।"))
+        }
+
+        if (!isOnlineProvider()) {
+            offlineCache?.getUrl(parsedUrl.toString(), allowStale = true)?.let { cached ->
+                return Result.success(cached.toDocSearchResult(fromCache = true))
+            }
+            return Result.failure(IOException("ইন্টারনেট সংযোগ নেই এবং এই লিংকটি অফলাইন ক্যাশে সংরক্ষিত নেই।"))
         }
 
         // Mandatory pre-open website safety inspection before fetching/learning any URL
@@ -413,6 +599,11 @@ class DocSearchService(
         return try {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
+                    if (response.code >= 500) {
+                        offlineCache?.getUrl(parsedUrl.toString(), allowStale = true)?.let { cached ->
+                            return Result.success(cached.toDocSearchResult(fromCache = true))
+                        }
+                    }
                     return Result.failure(IOException("HTTP ${response.code} ত্রুটি হয়েছে"))
                 }
                 val disp = response.header("Content-Disposition").orEmpty().lowercase()
@@ -447,21 +638,46 @@ class DocSearchService(
                 val host = overrideSource ?: parsedUrl.host.removePrefix("www.")
                 val topic = overrideTopic ?: inferTopic("$title $summary $host")
 
-                Result.success(
-                    DocSearchResult(
-                        title = title,
-                        topic = topic,
-                        summary = summary,
-                        codeSnippet = firstCode,
-                        sourceUrl = parsedUrl.toString(),
-                        sourceName = host
-                    )
+                val doc = DocSearchResult(
+                    title = title,
+                    topic = topic,
+                    summary = summary,
+                    codeSnippet = firstCode,
+                    sourceUrl = parsedUrl.toString(),
+                    sourceName = host,
+                    curatedTopicTitle = curatedTopicTitle
                 )
+                offlineCache?.putUrl(parsedUrl.toString(), doc.toCachedItem())
+                Result.success(doc)
             }
         } catch (e: Exception) {
+            offlineCache?.getUrl(parsedUrl.toString(), allowStale = true)?.let { cached ->
+                return Result.success(cached.toDocSearchResult(fromCache = true))
+            }
             Result.failure(IOException(e.localizedMessage ?: "নেটওয়ার্ক সংযোগ ব্যর্থ হয়েছে।"))
         }
     }
+
+    private fun DocSearchResult.toCachedItem(): CachedDocItem = CachedDocItem(
+        title = title,
+        topic = topic,
+        summary = summary,
+        codeSnippet = codeSnippet,
+        sourceUrl = sourceUrl,
+        sourceName = sourceName,
+        curatedTopicTitle = curatedTopicTitle
+    )
+
+    private fun CachedDocItem.toDocSearchResult(fromCache: Boolean): DocSearchResult = DocSearchResult(
+        title = title,
+        topic = topic,
+        summary = summary,
+        codeSnippet = codeSnippet,
+        sourceUrl = sourceUrl,
+        sourceName = sourceName,
+        curatedTopicTitle = curatedTopicTitle,
+        fromOfflineCache = fromCache
+    )
 
     private fun readBoundedText(response: okhttp3.Response, maxBytes: Int): String {
         val body = response.body ?: return ""
@@ -612,19 +828,22 @@ class DocSearchService(
         }.getOrDefault("")
     }
 
-    private fun inferStackOverflowTag(lower: String): String = when {
-        "cyber" in lower || "owasp" in lower || "security" in lower -> "security"
-        "python" in lower -> "python"
-        "javascript" in lower || "js " in lower -> "javascript"
-        "typescript" in lower -> "typescript"
-        "c++" in lower || "cpp" in lower -> "c++"
-        "java " in lower || lower == "java" -> "java"
-        "sql" in lower -> "sql"
-        "css" in lower -> "css"
-        "rust" in lower -> "rust"
-        "golang" in lower || "go " in lower -> "go"
-        "html" in lower -> "html"
-        else -> "kotlin"
+    internal fun inferStackOverflowTag(lower: String): String {
+        val tokens = lower.split(Regex("[^a-z0-9+#]+")).filter { it.isNotBlank() }.toSet()
+        return when {
+            "cyber" in tokens || "cybersecurity" in tokens || "owasp" in tokens || "security" in tokens -> "security"
+            "python" in tokens || "python3" in tokens || "asyncio" in tokens -> "python"
+            "javascript" in tokens || "js" in tokens -> "javascript"
+            "typescript" in tokens || "ts" in tokens -> "typescript"
+            "c++" in tokens || "cpp" in tokens -> "c++"
+            "java" in tokens -> "java"
+            "sql" in tokens || "sqlite" in tokens || "postgresql" in tokens -> "sql"
+            "css" in tokens || "flexbox" in tokens -> "css"
+            "rust" in tokens -> "rust"
+            "golang" in tokens || "go" in tokens -> "go"
+            "html" in tokens || "html5" in tokens -> "html"
+            else -> "kotlin"
+        }
     }
 
     private fun extractTagContent(html: String, tag: String): String {
@@ -635,17 +854,17 @@ class DocSearchService(
 
     private fun extractMetaDescription(html: String): String {
         val regex = Regex(
-            "<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']",
+            "<meta[^>]+(?:name|property)=[\"'](?:description|og:description)[\"'][^>]+content=[\"']([^\"']+)[\"']",
             RegexOption.IGNORE_CASE
         )
         val altRegex = Regex(
-            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+name=[\"']description[\"']",
+            "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:name|property)=[\"'](?:description|og:description)[\"']",
             RegexOption.IGNORE_CASE
         )
         val raw = regex.find(html)?.groupValues?.getOrNull(1)
             ?: altRegex.find(html)?.groupValues?.getOrNull(1)
             ?: ""
-        return decodeHtml(raw).trim()
+        return decodeHtml(raw).replace(Regex("\\s+"), " ").trim()
     }
 
     private fun extractFirstCodeBlock(html: String): String {
@@ -716,6 +935,7 @@ class DocSearchService(
         private const val LOW_DATA_MAX_BYTES = 96 * 1024
         private const val STANDARD_MAX_BYTES = 180 * 1024
         private const val MAX_LIVE_SEARCH_PAGES = 10
+        const val DEFAULT_MAX_RESULTS = 10
 
         val MULTI_LANGUAGE_SOURCES: List<LanguageTopicSource> = listOf(
             // Python

@@ -60,7 +60,8 @@ fun JarvisHudOrb(
     ttsStatus: TtsStatus,
     isGenerating: Boolean,
     onOrbClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     val isLiveConnecting = liveVoiceState is LiveVoiceState.Connecting || liveVoiceState is LiveVoiceState.Reconnecting
     val isLiveListening = liveVoiceState is LiveVoiceState.Listening
@@ -148,22 +149,32 @@ fun JarvisHudOrb(
         else -> "SYS // JARVIS STREAMING VOICE READY"
     }
 
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
+    val partial = when {
+        liveVoiceState is LiveVoiceState.Listening && liveVoiceState.partialUserText.isNotBlank() ->
+            liveVoiceState.partialUserText
+        liveVoiceState is LiveVoiceState.Speaking && liveVoiceState.partialAssistantText.isNotBlank() ->
+            liveVoiceState.partialAssistantText
+        voiceState is VoiceInputState.Listening -> voiceState.partialText
+        else -> ""
+    }
+
+    val orbSize = if (compact) 64.dp else 164.dp
+    val coreSize = if (compact) 34.dp else 66.dp
+    val iconSize = if (compact) 20.dp else 30.dp
+
+    val orbVisual: @Composable () -> Unit = {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(164.dp)
+                .size(orbSize)
                 .clip(CircleShape)
                 .clickable(onClick = onOrbClick)
                 .testTag("jarvis_voice_orb")
                 .semantics { contentDescription = statusTitle }
         ) {
-            Canvas(modifier = Modifier.size(164.dp)) {
+            Canvas(modifier = Modifier.size(orbSize)) {
                 val center = Offset(size.width / 2f, size.height / 2f)
-                val maxR = size.minDimension / 2f - 8f
+                val maxR = size.minDimension / 2f - (if (compact) 4f else 8f)
 
                 drawCircle(
                     brush = Brush.radialGradient(
@@ -192,7 +203,7 @@ fun JarvisHudOrb(
                             useCenter = false,
                             topLeft = topLeft,
                             size = arcSize,
-                            style = Stroke(width = 3.5f, cap = StrokeCap.Round)
+                            style = Stroke(width = if (compact) 2.5f else 3.5f, cap = StrokeCap.Round)
                         )
                     }
                 }
@@ -209,7 +220,7 @@ fun JarvisHudOrb(
                             useCenter = false,
                             topLeft = topLeft,
                             size = arcSize,
-                            style = Stroke(width = 2.5f, cap = StrokeCap.Round)
+                            style = Stroke(width = if (compact) 2f else 2.5f, cap = StrokeCap.Round)
                         )
                     }
                 }
@@ -219,14 +230,14 @@ fun JarvisHudOrb(
                     color = primaryGlow.copy(alpha = 0.85f),
                     radius = coreRadius,
                     center = center,
-                    style = Stroke(width = 3f)
+                    style = Stroke(width = if (compact) 2f else 3f)
                 )
             }
 
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(66.dp)
+                    .size(coreSize)
                     .clip(CircleShape)
                     .background(
                         Brush.linearGradient(
@@ -245,54 +256,95 @@ fun JarvisHudOrb(
                     },
                     contentDescription = statusTitle,
                     tint = primaryGlow,
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(iconSize)
                 )
             }
         }
+    }
 
-        Spacer(modifier = Modifier.height(6.dp))
-
-        Surface(
-            color = primaryGlow.copy(alpha = 0.12f),
-            shape = MaterialTheme.shapes.small
+    if (compact) {
+        Row(
+            modifier = modifier.padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+            orbVisual()
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
+                Surface(
+                    color = primaryGlow.copy(alpha = 0.12f),
+                    shape = MaterialTheme.shapes.small
+                ) {
+                    Text(
+                        text = statusCode,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = primaryGlow,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
                 Text(
-                    text = statusCode,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = primaryGlow
+                    text = statusTitle,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1
                 )
+                if (partial.isNotBlank()) {
+                    Text(
+                        text = "“$partial”",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (liveVoiceState is LiveVoiceState.Speaking) JarvisElectricBlue else JarvisCyan,
+                        maxLines = 1
+                    )
+                }
             }
         }
+    } else {
+        Column(
+            modifier = modifier,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            orbVisual()
 
-        Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
-        Text(
-            text = statusTitle,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onBackground
-        )
+            Surface(
+                color = primaryGlow.copy(alpha = 0.12f),
+                shape = MaterialTheme.shapes.small
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = statusCode,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = primaryGlow
+                    )
+                }
+            }
 
-        val partial = when {
-            liveVoiceState is LiveVoiceState.Listening && liveVoiceState.partialUserText.isNotBlank() ->
-                liveVoiceState.partialUserText
-            liveVoiceState is LiveVoiceState.Speaking && liveVoiceState.partialAssistantText.isNotBlank() ->
-                liveVoiceState.partialAssistantText
-            voiceState is VoiceInputState.Listening -> voiceState.partialText
-            else -> ""
-        }
-        if (partial.isNotBlank()) {
             Spacer(modifier = Modifier.height(4.dp))
+
             Text(
-                text = "“$partial”",
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (liveVoiceState is LiveVoiceState.Speaking) JarvisElectricBlue else JarvisCyan
+                text = statusTitle,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onBackground
             )
+
+            if (partial.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "“$partial”",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (liveVoiceState is LiveVoiceState.Speaking) JarvisElectricBlue else JarvisCyan
+                )
+            }
         }
     }
 }

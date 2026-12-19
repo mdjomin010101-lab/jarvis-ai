@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.util.Base64
+import android.util.Log
 import com.example.data.local.AppPreferences
 import com.example.data.local.MediaAttachmentHelper
 import kotlinx.coroutines.Dispatchers
@@ -25,11 +26,17 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
+class SourceImageLoadException(message: String) : IOException(message)
+
 class GeminiMediaClient(
     private val outputDir: File,
     private val preferences: AppPreferences,
-    private val errorMapper: (Int, String, String) -> String
+    private val errorMapper: (Int, String, String) -> String,
+    private val baseApiUrl: String = "https://generativelanguage.googleapis.com",
+    private val retryDelayMs: Long = 600L
 ) {
+    private val cleanBaseUrl: String
+        get() = baseApiUrl.trimEnd('/')
     private val client = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
@@ -47,8 +54,11 @@ class GeminiMediaClient(
     ): Result<List<JSONObject>> = withContext(Dispatchers.IO) {
         runCatching {
             val file = File(attachment.filePath)
-            if (!file.exists()) {
-                error("সংযুক্ত ফাইলটি ডিভাইসে পাওয়া যায়নি।")
+            if (!file.exists() || !file.isFile || !file.canRead()) {
+                throw SourceImageLoadException("সংযুক্ত ফাইলটি ডিভাইসে পাওয়া যায়নি বা পড়া যায়নি।")
+            }
+            if (file.length() <= 0L) {
+                throw SourceImageLoadException("সংযুক্ত ফাইলটি খালি (0 bytes)। অন্য একটি ফাইল বাছাই করুন।")
             }
 
             val lowerName = attachment.displayName.lowercase(Locale.US)
@@ -82,29 +92,32 @@ class GeminiMediaClient(
                 }
             }
 
-            // 3. Images -> inline_data (compressed safely if larger than 3.5 MB)
+            // 3. Images -> validated inlineData (normalized MIME, bounded size, clean Base64 without prefix/wraps)
             if (mime.startsWith("image/") || attachment.kind == "image") {
                 val (bytes, effectiveMime) = prepareImageBytes(file, mime)
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                if (b64.isBlank()) {
+                    throw SourceImageLoadException("ছবিটি Base64 ফরম্যাটে এনকোড করা যায়নি।")
+                }
                 return@runCatching listOf(
                     JSONObject().put(
-                        "inline_data",
+                        "inlineData",
                         JSONObject()
-                            .put("mime_type", effectiveMime)
+                            .put("mimeType", effectiveMime)
                             .put("data", b64)
                     )
                 )
             }
 
-            // 4. Small audio or PDF <= 3.5 MB -> fast inline_data
+            // 4. Small audio or PDF <= 3.5 MB -> fast inlineData
             val fileSize = file.length()
-            if ((mime.startsWith("audio/") || mime == "application/pdf") && fileSize <= 3_500_000L) {
+            if ((mime.startsWith("audio/") || mime == "application/pdf") && fileSize <= MAX_INLINE_MEDIA_BYTES) {
                 val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
                 return@runCatching listOf(
                     JSONObject().put(
-                        "inline_data",
+                        "inlineData",
                         JSONObject()
-                            .put("mime_type", mime)
+                            .put("mimeType", mime)
                             .put("data", b64)
                     )
                 )
@@ -141,22 +154,36 @@ class GeminiMediaClient(
             listOf(preferences.settings.value.verifiedImageModelId) +
                 discoveredImageModels +
                 PREFERRED_IMAGE_MODELS
-            ).filter { it.isNotBlank() }.distinct()
+            )
+            .map { it.trim().removePrefix("models/") }
+            .filter { it.isNotBlank() }
+            .distinct()
 
         val parts = JSONArray()
         if (!sourceImagePath.isNullOrBlank()) {
             val file = File(sourceImagePath)
-            if (!file.exists()) {
-                return@withContext Result.failure(IOException("মূল ছবিটি পাওয়া যায়নি।"))
+            if (!file.exists() || !file.isFile || !file.canRead()) {
+                return@withContext Result.failure(SourceImageLoadException("মূল ছবিটি ডিভাইসে পাওয়া যায়নি বা পড়া যায়নি।"))
+            }
+            if (file.length() <= 0L) {
+                return@withContext Result.failure(SourceImageLoadException("মূল ছবিটি খালি (0 bytes)। অন্য একটি ছবি বাছাই করুন।"))
             }
             val rawMime = sourceMimeType?.takeIf { it.isNotBlank() } ?: "image/jpeg"
-            val (bytes, effectiveMime) = prepareImageBytes(file, rawMime)
-            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            val prepared = runCatching { prepareImageBytes(file, rawMime) }.getOrElse { err ->
+                return@withContext Result.failure(
+                    if (err is SourceImageLoadException) err
+                    else SourceImageLoadException(err.message ?: "মূল ছবিটি প্রসেস করা যায়নি।")
+                )
+            }
+            val b64 = Base64.encodeToString(prepared.first, Base64.NO_WRAP)
+            if (b64.isBlank()) {
+                return@withContext Result.failure(SourceImageLoadException("মূল ছবিটি Base64-এ এনকোড করা যায়নি।"))
+            }
             parts.put(
                 JSONObject().put(
-                    "inline_data",
+                    "inlineData",
                     JSONObject()
-                        .put("mime_type", effectiveMime)
+                        .put("mimeType", prepared.second)
                         .put("data", b64)
                 )
             )
@@ -174,57 +201,104 @@ class GeminiMediaClient(
         }
         parts.put(JSONObject().put("text", effectivePrompt))
 
-        val payload = JSONObject()
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("parts", parts)
-                )
-            )
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
-            )
-
         var lastError = "Gemini দিয়ে ছবি এডিট বা তৈরি করা যায়নি।"
         for (modelId in candidates) {
             currentCoroutineContext().ensureActive()
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
-            val request = Request.Builder()
-                .url(url)
-                .header("x-goog-api-key", apiKey)
-                .header("Content-Type", "application/json")
-                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
+            val url = "$cleanBaseUrl/v1beta/models/$modelId:generateContent"
+            var modalities = listOf("TEXT", "IMAGE")
+            var triedImageOnlyFallback = false
+            var attempt = 0
+            val maxAttemptsPerModel = 2
 
-            try {
-                client.newCall(request).execute().use { response ->
-                    val rawBody = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        lastError = errorMapper(response.code, rawBody, modelId)
-                        if (response.code == 401 || response.code == 403) {
-                            return@withContext Result.failure(IOException(lastError))
+            while (attempt < maxAttemptsPerModel) {
+                attempt++
+                val payload = buildImageGenerationPayload(parts, modalities)
+                val request = Request.Builder()
+                    .url(url)
+                    .header("x-goog-api-key", apiKey)
+                    .header("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+
+                try {
+                    var shouldRetrySameModel = false
+                    client.newCall(request).execute().use { response ->
+                        val rawBody = response.body?.string().orEmpty()
+                        if (!response.isSuccessful) {
+                            val sanitizedErr = GeminiDirectAiRepository.sanitizeKeyFromMessage(rawBody.take(400))
+                            logWarn("ImageGen HTTP ${response.code} on $modelId (attempt $attempt): $sanitizedErr")
+                            lastError = errorMapper(response.code, rawBody, modelId)
+                            val lowerBody = rawBody.lowercase(Locale.US)
+                            val isInvalidKey = response.code == 401 ||
+                                response.code == 403 ||
+                                (response.code == 400 &&
+                                    ("api_key_invalid" in lowerBody || "api key not valid" in lowerBody))
+                            if (isInvalidKey) {
+                                return@withContext Result.failure(IOException(lastError))
+                            }
+                            if (response.code == 400 && !triedImageOnlyFallback &&
+                                ("modalit" in lowerBody || "response_modalit" in lowerBody)
+                            ) {
+                                triedImageOnlyFallback = true
+                                modalities = listOf("IMAGE")
+                                attempt--
+                                shouldRetrySameModel = true
+                                return@use
+                            }
+                            if (isTransientHttpStatus(response.code) && attempt < maxAttemptsPerModel) {
+                                shouldRetrySameModel = true
+                                return@use
+                            }
+                            return@use
                         }
-                        return@use
+
+                        if (rawBody.isBlank()) {
+                            logWarn("ImageGen empty body on $modelId (attempt $attempt)")
+                            lastError = "Gemini সার্ভার থেকে খালি রেসপন্স এসেছে ($modelId)।"
+                            if (attempt < maxAttemptsPerModel) {
+                                shouldRetrySameModel = true
+                            }
+                            return@use
+                        }
+
+                        when (val parsed = parseGeneratedImageResponse(rawBody, modelId)) {
+                            is ParsedImageResult.Success -> {
+                                if (modelId != preferences.settings.value.verifiedImageModelId) {
+                                    preferences.setVerifiedImageModelId(modelId)
+                                }
+                                return@withContext Result.success(parsed.media)
+                            }
+                            is ParsedImageResult.Failure -> {
+                                logWarn("ImageGen parse/output issue on $modelId: ${parsed.reason}")
+                                lastError = parsed.reason
+                                // Retry once on transient empty/malformed output if no hard safety block
+                                if (parsed.retryable && attempt < maxAttemptsPerModel) {
+                                    shouldRetrySameModel = true
+                                }
+                            }
+                        }
                     }
-
-                    val parsed = parseGeneratedImageResponse(rawBody, modelId)
-                    if (parsed != null) {
-                        if (modelId != preferences.settings.value.verifiedImageModelId) {
-                            preferences.setVerifiedImageModelId(modelId)
-                        }
-                        return@withContext Result.success(parsed)
+                    if (!shouldRetrySameModel) break
+                    if (retryDelayMs > 0L) delay(retryDelayMs * attempt)
+                } catch (e: IOException) {
+                    val safeMsg = GeminiDirectAiRepository.sanitizeKeyFromMessage(
+                        e.localizedMessage ?: "ছবি প্রসেস করতে নেটওয়ার্ক সমস্যা হয়েছে।"
+                    )
+                    logWarn("ImageGen IO failure on $modelId (attempt $attempt): $safeMsg")
+                    lastError = safeMsg
+                    if (attempt < maxAttemptsPerModel) {
+                        if (retryDelayMs > 0L) delay(retryDelayMs * attempt)
                     } else {
-                        lastError = "মডেল ($modelId) টেক্সট দিলেও কোনো ছবি আউটপুট দেয়নি। অন্যভাবে চেষ্টা করুন।"
+                        break
                     }
+                } catch (e: Exception) {
+                    val safeMsg = GeminiDirectAiRepository.sanitizeKeyFromMessage(
+                        e.localizedMessage ?: "ছবি প্রসেস করতে অপ্রত্যাশিত সমস্যা হয়েছে।"
+                    )
+                    logWarn("ImageGen error on $modelId: $safeMsg")
+                    lastError = safeMsg
+                    break
                 }
-            } catch (e: Exception) {
-                lastError = GeminiDirectAiRepository.sanitizeKeyFromMessage(
-                    e.localizedMessage ?: "ছবি প্রসেস করতে নেটওয়ার্ক সমস্যা হয়েছে।"
-                )
             }
         }
         Result.failure(IOException(lastError))
@@ -275,7 +349,7 @@ class GeminiMediaClient(
         for (modelId in candidates) {
             currentCoroutineContext().ensureActive()
             onProgress("ভিডিও জেনারেশন শুরু হচ্ছে ($modelId)...")
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:predictLongRunning"
+            val url = "$cleanBaseUrl/v1beta/models/${modelId.trim().removePrefix("models/")}:predictLongRunning"
             val request = Request.Builder()
                 .url(url)
                 .header("x-goog-api-key", apiKey)
@@ -328,7 +402,7 @@ class GeminiMediaClient(
         onProgress: suspend (String) -> Unit
     ): Result<GeneratedMediaResult> {
         val cleanOp = operationName.trimStart('/')
-        val pollUrl = "https://generativelanguage.googleapis.com/v1beta/$cleanOp"
+        val pollUrl = "$cleanBaseUrl/v1beta/$cleanOp"
 
         for (attempt in 1..40) {
             currentCoroutineContext().ensureActive()
@@ -451,7 +525,7 @@ class GeminiMediaClient(
         val fileLength = file.length()
         val startJson = JSONObject().put("file", JSONObject().put("display_name", displayName))
         val startReq = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/upload/v1beta/files")
+            .url("$cleanBaseUrl/upload/v1beta/files")
             .header("x-goog-api-key", apiKey)
             .header("X-Goog-Upload-Protocol", "resumable")
             .header("X-Goog-Upload-Command", "start")
@@ -500,7 +574,7 @@ class GeminiMediaClient(
             onProgress("ফাইল প্রসেস হচ্ছে (${attempt * 2} সেকেন্ড)...")
             delay(2000L)
             val statusReq = Request.Builder()
-                .url("https://generativelanguage.googleapis.com/v1beta/$fileName")
+                .url("$cleanBaseUrl/v1beta/$fileName")
                 .header("x-goog-api-key", apiKey)
                 .get()
                 .build()
@@ -521,19 +595,80 @@ class GeminiMediaClient(
         throw IOException("ফাইল প্রসেসিং টাইমআউট হয়েছে। আবার চেষ্টা করুন।")
     }
 
-    private fun parseGeneratedImageResponse(rawBody: String, modelId: String): GeneratedMediaResult? {
-        val root = JSONObject(rawBody)
-        val candidates = root.optJSONArray("candidates") ?: return null
-        if (candidates.length() == 0) return null
-        val content = candidates.getJSONObject(0).optJSONObject("content") ?: return null
-        val parts = content.optJSONArray("parts") ?: return null
+    private sealed interface ParsedImageResult {
+        data class Success(val media: GeneratedMediaResult) : ParsedImageResult
+        data class Failure(val reason: String, val retryable: Boolean) : ParsedImageResult
+    }
+
+    private fun buildImageGenerationPayload(parts: JSONArray, modalities: List<String>): JSONObject {
+        val modalitiesArr = JSONArray()
+        modalities.forEach { modalitiesArr.put(it) }
+        return JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", parts)
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject().put("responseModalities", modalitiesArr)
+            )
+    }
+
+    private fun parseGeneratedImageResponse(rawBody: String, modelId: String): ParsedImageResult {
+        val root = runCatching { JSONObject(rawBody) }.getOrElse {
+            return ParsedImageResult.Failure(
+                reason = "Gemini সার্ভার থেকে অসঙ্গত JSON রেসপন্স এসেছে ($modelId)।",
+                retryable = true
+            )
+        }
+
+        val blockReason = root.optJSONObject("promptFeedback")?.optString("blockReason", "").orEmpty()
+        if (blockReason.isNotBlank()) {
+            return ParsedImageResult.Failure(
+                reason = "নিরাপত্তা নীতির কারণে ছবির অনুরোধ ব্লক হয়েছে ($blockReason)। অন্যভাবে লিখে চেষ্টা করুন।",
+                retryable = false
+            )
+        }
+
+        val candidates = root.optJSONArray("candidates")
+        if (candidates == null || candidates.length() == 0) {
+            return ParsedImageResult.Failure(
+                reason = "মডেল ($modelId) কোনো ছবি আউটপুট দেয়নি। আবার চেষ্টা করুন।",
+                retryable = true
+            )
+        }
+        val firstCandidate = candidates.optJSONObject(0) ?: return ParsedImageResult.Failure(
+            reason = "মডেল ($modelId) থেকে খালি রেসপন্স এসেছে।",
+            retryable = true
+        )
+        val finishReason = firstCandidate.optString("finishReason", "")
+        val content = firstCandidate.optJSONObject("content")
+        val parts = content?.optJSONArray("parts")
+        if (parts == null || parts.length() == 0) {
+            val detail = if (finishReason.isNotBlank() && finishReason != "STOP") " ($finishReason)" else ""
+            val blocked = finishReason.contains("SAFETY", ignoreCase = true) ||
+                finishReason.contains("PROHIBITED", ignoreCase = true) ||
+                finishReason.contains("RECITATION", ignoreCase = true)
+            return ParsedImageResult.Failure(
+                reason = if (blocked) {
+                    "নিরাপত্তা বা নীতিমালার কারণে ছবি তৈরি হয়নি$detail। অন্য বর্ণনা দিয়ে চেষ্টা করুন।"
+                } else {
+                    "মডেল ($modelId) কোনো ছবি আউটপুট দেয়নি$detail।"
+                },
+                retryable = !blocked
+            )
+        }
 
         val textSb = StringBuilder()
         var imageB64: String? = null
         var imageMime = "image/png"
 
         for (i in 0 until parts.length()) {
-            val part = parts.getJSONObject(i)
+            val part = parts.optJSONObject(i) ?: continue
             val t = part.optString("text", "")
             if (t.isNotBlank() && !part.optBoolean("thought", false)) {
                 if (textSb.isNotEmpty()) textSb.append('\n')
@@ -544,18 +679,44 @@ class GeminiMediaClient(
                 val data = inlineObj.optString("data", "")
                 if (data.isNotBlank()) {
                     imageB64 = data
-                    imageMime = inlineObj.optString("mimeType", inlineObj.optString("mime_type", "image/png"))
+                    val rawOutMime = inlineObj.optString(
+                        "mimeType",
+                        inlineObj.optString("mime_type", "image/png")
+                    )
+                    imageMime = if (rawOutMime.equals("image/jpg", true)) "image/jpeg" else rawOutMime.ifBlank { "image/png" }
                 }
             }
         }
 
-        val b64 = imageB64 ?: return null
-        val decoded = Base64.decode(b64, Base64.DEFAULT)
+        val rawB64 = imageB64 ?: return ParsedImageResult.Failure(
+            reason = if (finishReason.isNotBlank() && finishReason != "STOP") {
+                "মডেল ($modelId) ছবি আউটপুট দেয়নি ($finishReason)। অন্যভাবে চেষ্টা করুন।"
+            } else {
+                "মডেল ($modelId) টেক্সট দিলেও কোনো ছবি আউটপুট দেয়নি। অন্যভাবে চেষ্টা করুন।"
+            },
+            retryable = false
+        )
+
+        val cleanedB64 = stripDataUrlPrefix(rawB64).replace(Regex("\\s+"), "")
+        val decoded = runCatching { Base64.decode(cleanedB64, Base64.DEFAULT) }.getOrElse {
+            return ParsedImageResult.Failure(
+                reason = "তৈরি হওয়া ছবির ডেটা ডিকোড করা যায়নি ($modelId)।",
+                retryable = true
+            )
+        }
+        if (decoded.isEmpty()) {
+            return ParsedImageResult.Failure(
+                reason = "তৈরি হওয়া ছবিটি খালি ছিল ($modelId)।",
+                retryable = true
+            )
+        }
+
         val ext = when {
             imageMime.contains("jpeg", true) || imageMime.contains("jpg", true) -> "jpg"
             imageMime.contains("webp", true) -> "webp"
             else -> "png"
         }
+        outputDir.mkdirs()
         val fileName = "jarvis_edited_${System.currentTimeMillis()}.$ext"
         val outFile = File(outputDir, fileName)
         outFile.writeBytes(decoded)
@@ -563,27 +724,67 @@ class GeminiMediaClient(
         val caption = textSb.toString().trim().ifBlank {
             "আপনার ছবিটি প্রস্তুত হয়েছে। নিচে সেভ বা শেয়ার করতে পারেন।"
         }
-        return GeneratedMediaResult(
-            filePath = outFile.absolutePath,
-            mimeType = imageMime,
-            displayName = fileName,
-            captionText = caption,
-            modelUsed = modelId
+        return ParsedImageResult.Success(
+            GeneratedMediaResult(
+                filePath = outFile.absolutePath,
+                mimeType = imageMime,
+                displayName = fileName,
+                captionText = caption,
+                modelUsed = modelId
+            )
         )
     }
 
-    private fun prepareImageBytes(file: File, mimeType: String): Pair<ByteArray, String> {
-        val supportedDirect = mimeType.equals("image/jpeg", true) ||
-            mimeType.equals("image/png", true) ||
-            mimeType.equals("image/webp", true)
-        if (file.length() <= 3_500_000L && supportedDirect) {
-            return file.readBytes() to mimeType.lowercase(Locale.US)
+    internal fun prepareImageBytes(file: File, mimeType: String): Pair<ByteArray, String> {
+        if (!file.exists() || !file.isFile || !file.canRead()) {
+            throw SourceImageLoadException("ছবিটি ডিভাইসে পাওয়া যায়নি বা পড়া যায়নি।")
         }
-        return compressBitmapFileToJpeg(file, maxDim = 2048, quality = 90) to "image/jpeg"
+        val fileLength = file.length()
+        if (fileLength <= 0L) {
+            throw SourceImageLoadException("ছবিটি খালি (0 bytes)। অন্য একটি ছবি বাছাই করুন।")
+        }
+
+        val headerBytes = readHeaderBytes(file, 16)
+        val detectedMime = detectImageMimeFromMagicBytes(headerBytes)
+        val normalizedInputMime = normalizeImageMimeType(mimeType, detectedMime)
+        if (detectedMime != null && mimeType.isNotBlank() &&
+            !mimeType.equals(detectedMime, ignoreCase = true)
+        ) {
+            logWarn("ImageInput MIME corrected from '$mimeType' to detected '$detectedMime' for ${file.name}")
+        }
+        val supportedDirect = normalizedInputMime == "image/jpeg" ||
+            normalizedInputMime == "image/png" ||
+            normalizedInputMime == "image/webp"
+
+        // If the file is already a valid JPEG/PNG/WebP within the inline size limit, send exact bytes directly
+        if (fileLength <= MAX_INLINE_MEDIA_BYTES && supportedDirect &&
+            (detectedMime == null || detectedMime == normalizedInputMime)
+        ) {
+            // Only bypass bitmap decoding when header magic bytes confirm a real image format
+            if (detectedMime != null) {
+                val bytes = file.readBytes()
+                if (bytes.isEmpty()) {
+                    throw SourceImageLoadException("ছবিটি পড়া যায়নি (খালি ডেটা)।")
+                }
+                return bytes to detectedMime
+            }
+        }
+
+        // Reject unrecognized/corrupt non-image bytes up front before attempting bitmap decoding
+        if (!isDecodableImageHeader(headerBytes)) {
+            throw SourceImageLoadException("ফাইলটি একটি সঠিক ছবি নয় বা নষ্ট হয়ে গেছে। অন্য একটি JPG/PNG/WebP ছবি বাছাই করুন।")
+        }
+
+        // Otherwise decode & progressively compress to JPEG within MAX_INLINE_MEDIA_BYTES
+        val compressed = compressBitmapFileWithinLimit(file, MAX_INLINE_MEDIA_BYTES)
+        if (compressed.isEmpty()) {
+            throw SourceImageLoadException("ছবিটি প্রসেস করা যায়নি। অন্য একটি JPG/PNG/WebP ছবি বাছাই করুন।")
+        }
+        return compressed to "image/jpeg"
     }
 
     fun compressImageToJpegBytes(file: File, maxDim: Int = 1024, quality: Int = 78): ByteArray? {
-        if (!file.exists()) return null
+        if (!file.exists() || file.length() <= 0L) return null
         return runCatching { compressBitmapFileToJpeg(file, maxDim, quality) }.getOrNull()
     }
 
@@ -615,29 +816,89 @@ class GeminiMediaClient(
                 frames.add(baos.toByteArray())
             }
             frames
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            logWarn("Video keyframe extraction failed for ${file.name}: ${e.javaClass.simpleName}: ${e.message}")
             emptyList()
         } finally {
             runCatching { retriever.release() }
         }
     }
 
+    private fun compressBitmapFileWithinLimit(file: File, maxBytes: Long): ByteArray {
+        val ladder = listOf(
+            2048 to 88,
+            1600 to 80,
+            1280 to 72,
+            1024 to 62,
+            800 to 55
+        )
+        var lastAttempt: ByteArray? = null
+        for ((maxDim, quality) in ladder) {
+            val encoded = compressBitmapFileToJpeg(file, maxDim = maxDim, quality = quality)
+            if (encoded.isNotEmpty() && encoded.size <= maxBytes) {
+                return encoded
+            }
+            lastAttempt = encoded
+        }
+        val finalBytes = lastAttempt
+        if (finalBytes != null && finalBytes.isNotEmpty() && finalBytes.size <= maxBytes) {
+            return finalBytes
+        }
+        throw SourceImageLoadException("ছবিটি খুব বড় (${MediaAttachmentHelper.formatBytes(file.length())})। ছোট সাইজের ছবি বাছাই করুন।")
+    }
+
     private fun compressBitmapFileToJpeg(file: File, maxDim: Int, quality: Int): ByteArray {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            logWarn("Image decode bounds failed for ${file.name} (${file.length()} bytes)")
+            throw SourceImageLoadException("ছবিটি পড়া বা ডিকোড করা যায়নি। সঠিক JPG/PNG/WebP ছবি বাছাই করুন।")
+        }
         var sampleSize = 1
         while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
             sampleSize *= 2
         }
-        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
-            ?: return file.readBytes()
-        val scaled = scaleBitmapDown(bmp, maxDim)
-        val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-        if (scaled !== bmp) scaled.recycle()
-        bmp.recycle()
-        return baos.toByteArray()
+        var attempts = 0
+        while (attempts < 3) {
+            attempts++
+            try {
+                val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+                    ?: throw SourceImageLoadException("ছবিটি ডিকোড করা যায়নি। অন্য একটি ছবি বাছাই করুন।")
+                val targetDim = maxOf(512, maxDim / (1 shl (attempts - 1)))
+                val scaled = scaleBitmapDown(bmp, targetDim)
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                if (scaled !== bmp) scaled.recycle()
+                bmp.recycle()
+                return baos.toByteArray()
+            } catch (oom: OutOfMemoryError) {
+                logWarn("OOM decoding ${file.name} at sampleSize=$sampleSize (attempt $attempts); retrying downscaled.")
+                sampleSize *= 2
+                if (attempts >= 3) {
+                    throw SourceImageLoadException("ছবিটি মেমরির জন্য খুব বড়। ছোট সাইজের ছবি বাছাই করুন।")
+                }
+            }
+        }
+        throw SourceImageLoadException("ছবিটি প্রসেস করা যায়নি। অন্য একটি ছবি বাছাই করুন।")
+    }
+
+    private fun readHeaderBytes(file: File, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        return runCatching {
+            file.inputStream().use { input ->
+                val read = input.read(buf)
+                if (read <= 0) ByteArray(0) else buf.copyOf(read)
+            }
+        }.getOrDefault(ByteArray(0))
+    }
+
+    private fun isTransientHttpStatus(code: Int): Boolean {
+        return code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+    }
+
+    private fun logWarn(message: String) {
+        runCatching { Log.w("GeminiMediaClient", message) }
     }
 
     private fun scaleBitmapDown(bmp: Bitmap, maxDim: Int): Bitmap {
@@ -689,6 +950,97 @@ class GeminiMediaClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val MAX_INLINE_MEDIA_BYTES = 3_500_000L
+
+        internal fun stripDataUrlPrefix(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("data:", ignoreCase = true)) {
+                val commaIdx = trimmed.indexOf(',')
+                if (commaIdx >= 0 && commaIdx + 1 < trimmed.length) {
+                    return trimmed.substring(commaIdx + 1)
+                }
+            }
+            return trimmed
+        }
+
+        internal fun detectImageMimeFromMagicBytes(header: ByteArray): String? {
+            if (header.size >= 3 &&
+                header[0] == 0xFF.toByte() &&
+                header[1] == 0xD8.toByte() &&
+                header[2] == 0xFF.toByte()
+            ) {
+                return "image/jpeg"
+            }
+            if (header.size >= 8 &&
+                header[0] == 0x89.toByte() &&
+                header[1] == 0x50.toByte() &&
+                header[2] == 0x4E.toByte() &&
+                header[3] == 0x47.toByte() &&
+                header[4] == 0x0D.toByte() &&
+                header[5] == 0x0A.toByte() &&
+                header[6] == 0x1A.toByte() &&
+                header[7] == 0x0A.toByte()
+            ) {
+                return "image/png"
+            }
+            if (header.size >= 12 &&
+                header[0] == 'R'.code.toByte() &&
+                header[1] == 'I'.code.toByte() &&
+                header[2] == 'F'.code.toByte() &&
+                header[3] == 'F'.code.toByte() &&
+                header[8] == 'W'.code.toByte() &&
+                header[9] == 'E'.code.toByte() &&
+                header[10] == 'B'.code.toByte() &&
+                header[11] == 'P'.code.toByte()
+            ) {
+                return "image/webp"
+            }
+            if (header.size >= 6 &&
+                header[0] == 'G'.code.toByte() &&
+                header[1] == 'I'.code.toByte() &&
+                header[2] == 'F'.code.toByte() &&
+                header[3] == '8'.code.toByte()
+            ) {
+                return "image/gif"
+            }
+            return null
+        }
+
+        internal fun isDecodableImageHeader(header: ByteArray): Boolean {
+            if (detectImageMimeFromMagicBytes(header) != null) return true
+            // BMP: "BM"
+            if (header.size >= 2 && header[0] == 'B'.code.toByte() && header[1] == 'M'.code.toByte()) {
+                return true
+            }
+            // HEIF / HEIC / AVIF ISO BMFF container: "ftyp" at offset 4..7
+            if (header.size >= 12 &&
+                header[4] == 'f'.code.toByte() &&
+                header[5] == 't'.code.toByte() &&
+                header[6] == 'y'.code.toByte() &&
+                header[7] == 'p'.code.toByte()
+            ) {
+                return true
+            }
+            // TIFF: "II*\0" or "MM\0*"
+            if (header.size >= 4 && (
+                    (header[0] == 0x49.toByte() && header[1] == 0x49.toByte() && header[2] == 0x2A.toByte() && header[3] == 0x00.toByte()) ||
+                        (header[0] == 0x4D.toByte() && header[1] == 0x4D.toByte() && header[2] == 0x00.toByte() && header[3] == 0x2A.toByte())
+                    )
+            ) {
+                return true
+            }
+            return false
+        }
+
+        internal fun normalizeImageMimeType(rawMime: String, detectedMime: String?): String {
+            val cleaned = rawMime.trim().lowercase(Locale.US)
+            if (detectedMime != null) return detectedMime
+            return when (cleaned) {
+                "image/jpg" -> "image/jpeg"
+                "", "image/*", "application/octet-stream" -> "image/jpeg"
+                else -> cleaned
+            }
+        }
 
         val PREFERRED_IMAGE_MODELS = listOf(
             "gemini-2.5-flash-image",

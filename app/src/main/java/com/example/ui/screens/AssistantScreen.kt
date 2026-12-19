@@ -12,6 +12,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -91,6 +92,9 @@ import com.example.ui.theme.jarvisOutlinedTextFieldColors
 import com.example.voice.LiveVoiceState
 import com.example.voice.TtsStatus
 import com.example.voice.VoiceInputState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun AssistantScreen(
@@ -217,19 +221,23 @@ fun AssistantScreen(
         }
     }
 
+    val partialClassicSpeech = (voiceState as? VoiceInputState.Listening)?.partialText.orEmpty()
+    val activeLiveUserText = liveUserTranscript.ifBlank { partialClassicSpeech }
+    val liveTextToShow = liveAssistantTranscript.ifBlank { streamingReplyText }
+    val extraListItems = (if (activeLiveUserText.isNotBlank()) 1 else 0) +
+        (if (liveTextToShow.isNotBlank() || isGenerating) 1 else 0)
+
     LaunchedEffect(
         messages.size,
+        extraListItems,
         streamingReplyText.length,
         liveUserTranscript.length,
-        liveAssistantTranscript.length
+        liveAssistantTranscript.length,
+        isGenerating
     ) {
-        if (messages.isNotEmpty() ||
-            streamingReplyText.isNotEmpty() ||
-            liveUserTranscript.isNotEmpty() ||
-            liveAssistantTranscript.isNotEmpty()
-        ) {
-            val targetIdx = messages.size
-            listState.animateScrollToItem(targetIdx.coerceAtLeast(0))
+        val totalItems = messages.size + extraListItems
+        if (totalItems > 0) {
+            listState.animateScrollToItem((totalItems - 1).coerceAtLeast(0))
         }
     }
 
@@ -296,7 +304,7 @@ fun AssistantScreen(
 
     val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .drawBehind {
@@ -314,6 +322,7 @@ fun AssistantScreen(
             },
         contentAlignment = Alignment.TopCenter
     ) {
+        val isCompactHeight = maxHeight < 640.dp
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -327,7 +336,7 @@ fun AssistantScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "J.A.R.V.I.S // বাংলা ভয়েস কোর",
                         style = MaterialTheme.typography.titleLarge,
@@ -404,6 +413,7 @@ fun AssistantScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 8.dp)
+                        .testTag("chat_error_banner")
                 ) {
                     Row(
                         modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
@@ -478,7 +488,7 @@ fun AssistantScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp),
+                    .padding(vertical = if (isCompactHeight) 4.dp else 8.dp),
                 contentAlignment = Alignment.Center
             ) {
                 JarvisHudOrb(
@@ -486,7 +496,9 @@ fun AssistantScreen(
                     liveVoiceState = liveVoiceState,
                     ttsStatus = ttsStatus,
                     isGenerating = isGenerating,
-                    onOrbClick = ::handleOrbOrMicClick
+                    compact = isCompactHeight,
+                    onOrbClick = ::handleOrbOrMicClick,
+                    modifier = if (isCompactHeight) Modifier.fillMaxWidth() else Modifier
                 )
             }
 
@@ -495,9 +507,6 @@ fun AssistantScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                val partialClassicSpeech = (voiceState as? VoiceInputState.Listening)?.partialText.orEmpty()
-                val activeLiveUserText = liveUserTranscript.ifBlank { partialClassicSpeech }
-
                 if (messages.isEmpty() &&
                     streamingReplyText.isBlank() &&
                     activeLiveUserText.isBlank() &&
@@ -510,7 +519,9 @@ fun AssistantScreen(
                         state = listState,
                         contentPadding = PaddingValues(vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("chat_message_list")
                     ) {
                         items(messages, key = { it.id }) { msg ->
                             ChatMessageBubble(
@@ -561,7 +572,6 @@ fun AssistantScreen(
                             }
                         }
 
-                        val liveTextToShow = liveAssistantTranscript.ifBlank { streamingReplyText }
                         if (liveTextToShow.isNotBlank()) {
                             item(key = "streaming_bubble") {
                                 Card(
@@ -575,14 +585,28 @@ fun AssistantScreen(
                                         bottomStart = 4.dp,
                                         bottomEnd = 18.dp
                                     ),
-                                    modifier = Modifier.widthIn(max = 560.dp)
+                                    modifier = Modifier
+                                        .widthIn(max = 560.dp)
+                                        .testTag("streaming_reply_bubble")
                                 ) {
                                     Column(modifier = Modifier.padding(14.dp)) {
-                                        Text(
-                                            text = "J.A.R.V.I.S • লাইভ উত্তর",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = JarvisCyan
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "J.A.R.V.I.S • লাইভ উত্তর",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = JarvisCyan
+                                            )
+                                            if (isGenerating) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(12.dp),
+                                                    strokeWidth = 1.5.dp,
+                                                    color = JarvisCyan
+                                                )
+                                            }
+                                        }
                                         Spacer(modifier = Modifier.height(4.dp))
                                         Text(
                                             text = liveTextToShow,
@@ -597,7 +621,9 @@ fun AssistantScreen(
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    modifier = Modifier.padding(vertical = 6.dp)
+                                    modifier = Modifier
+                                        .padding(vertical = 6.dp)
+                                        .testTag("chat_loading_indicator")
                                 ) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(20.dp),
@@ -754,7 +780,7 @@ fun AssistantScreen(
                         keyboardActions = KeyboardActions(
                             onSend = {
                                 if (canSend) {
-                                    onSendMessage(inputValue.text, null)
+                                    onSendMessage(inputValue.text.trim(), null)
                                     inputValue = TextFieldValue("")
                                 }
                             }
@@ -800,7 +826,8 @@ fun AssistantScreen(
                 Surface(
                     onClick = {
                         if (canSend) {
-                            onSendMessage(inputValue.text, null)
+                            val messageText = inputValue.text.trim()
+                            onSendMessage(messageText, null)
                             inputValue = TextFieldValue("")
                         }
                     },
@@ -817,16 +844,24 @@ fun AssistantScreen(
                         modifier = Modifier.padding(12.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = "বার্তা পাঠান",
-                            tint = if (canSend) {
-                                MaterialTheme.colorScheme.onPrimary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(22.dp)
-                        )
+                        if (isGenerating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = "বার্তা পাঠান",
+                                tint = if (canSend) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -896,6 +931,8 @@ private fun ChatMessageBubble(
     onCopyCode: (String) -> Unit
 ) {
     val isUser = message.role == "user"
+    val formattedTime = remember(message.timestamp) { formatChatTimestamp(message.timestamp) }
+    val bubbleTag = if (isUser) "chat_bubble_user_${message.id}" else "chat_bubble_assistant_${message.id}"
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
@@ -918,7 +955,9 @@ private fun ChatMessageBubble(
                 bottomStart = if (isUser) 18.dp else 4.dp,
                 bottomEnd = if (isUser) 4.dp else 18.dp
             ),
-            modifier = Modifier.widthIn(max = 560.dp)
+            modifier = Modifier
+                .widthIn(max = 560.dp)
+                .testTag(bubbleTag)
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(
@@ -926,15 +965,32 @@ private fun ChatMessageBubble(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (isUser) "আপনি" else "J.A.R.V.I.S",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isUser) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.primary
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isUser) "আপনি" else "J.A.R.V.I.S",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isUser) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            }
+                        )
+                        if (formattedTime.isNotBlank()) {
+                            Text(
+                                text = formattedTime,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isUser) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.72f)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.testTag("chat_timestamp_${message.id}")
+                            )
                         }
-                    )
+                    }
 
                     if (!isUser) {
                         IconButton(
@@ -1037,4 +1093,11 @@ private fun ChatMessageBubble(
             }
         }
     }
+}
+
+private fun formatChatTimestamp(timestampMs: Long): String {
+    if (timestampMs <= 0L) return ""
+    return runCatching {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+    }.getOrDefault("")
 }
