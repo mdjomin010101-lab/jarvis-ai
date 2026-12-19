@@ -200,6 +200,7 @@ class GeminiLiveVoiceManager(
 
     private var toolExecutor: JarvisToolExecutor? = null
     private var onTurnCompletedCallback: ((userText: String, assistantText: String) -> Unit)? = null
+    var onLiveAudioStarted: (() -> Unit)? = null
 
     private val minInputBufSize: Int by lazy {
         val min = AudioRecord.getMinBufferSize(
@@ -633,6 +634,7 @@ class GeminiLiveVoiceManager(
         if (pcmBytes.isEmpty()) return
 
         if (!isAssistantSpeaking.getAndSet(true)) {
+            onLiveAudioStarted?.invoke()
             _state.value = LiveVoiceState.Speaking(
                 partialAssistantText = _liveAssistantTranscript.value
             )
@@ -779,7 +781,7 @@ class GeminiLiveVoiceManager(
     internal fun buildSetupPayloadJson(
         modelId: String,
         handle: String?,
-        @Suppress("UNUSED_PARAMETER") minimal: Boolean = false
+        minimal: Boolean = false
     ): String {
         val cleanModelId = modelId.trim().removePrefix("models/")
         val generationConfig = JSONObject()
@@ -794,6 +796,10 @@ class GeminiLiveVoiceManager(
                     )
                 )
             )
+        // Zero thinking budget on Gemini 2.5 native audio so replies start instantly like a real call
+        if (cleanModelId.lowercase().startsWith("gemini-2.5")) {
+            generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        }
 
         val resumptionObj = JSONObject()
         if (!handle.isNullOrBlank()) {
@@ -816,6 +822,19 @@ class GeminiLiveVoiceManager(
             .put("outputAudioTranscription", JSONObject())
             .put("tools", JarvisModelTools.buildGeminiToolsArray())
             .put("sessionResumption", resumptionObj)
+
+        if (!minimal) {
+            // Fast server-side turn detection without activityHandling so natural interruption always works
+            val autoVad = JSONObject()
+                .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
+                .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                .put("prefixPaddingMs", 80)
+                .put("silenceDurationMs", 1000)
+            setupObj.put(
+                "realtimeInputConfig",
+                JSONObject().put("automaticActivityDetection", autoVad)
+            )
+        }
 
         return JSONObject().put("setup", setupObj).toString()
     }
@@ -1163,7 +1182,10 @@ class GeminiLiveVoiceManager(
             _liveAssistantTranscript.value = ""
         }
         if (userTxt.isNotBlank() || assistantTxt.isNotBlank()) {
-            onTurnCompletedCallback?.invoke(userTxt, assistantTxt)
+            val cb = onTurnCompletedCallback
+            if (cb != null) {
+                scope.launch { cb.invoke(userTxt, assistantTxt) }
+            }
         }
     }
 

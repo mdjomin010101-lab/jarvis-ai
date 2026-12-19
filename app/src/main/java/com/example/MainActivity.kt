@@ -183,6 +183,9 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
     val builtProjects by viewModel.builtProjects.collectAsStateWithLifecycle()
     val isBuildingWebProject by viewModel.isBuildingWebProject.collectAsStateWithLifecycle()
     val streamingGameCode by viewModel.streamingGameCode.collectAsStateWithLifecycle()
+    val bigGameBuildStatus by viewModel.bigGameBuildStatus.collectAsStateWithLifecycle()
+    val gameExtrasMap by viewModel.gameExtrasMap.collectAsStateWithLifecycle()
+    val resumableGameProjects by viewModel.resumableGameProjects.collectAsStateWithLifecycle()
     val storageStatus by viewModel.storageStatus.collectAsStateWithLifecycle()
     val disposableFiles by viewModel.disposableFiles.collectAsStateWithLifecycle()
     val pendingDeleteFile by viewModel.pendingDeleteFile.collectAsStateWithLifecycle()
@@ -629,7 +632,13 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                                     approved = approved,
                                     fromScreenTap = fromScreenTap
                                 )
-                            }
+                            },
+                            builtProjects = builtProjects,
+                            gameExtrasMap = gameExtrasMap,
+                            bigGameBuildStatus = bigGameBuildStatus,
+                            onPlayBuiltGame = { proj -> openUrlSafely(proj.url) },
+                            onDownloadBuiltGame = { dlUrl -> openUrlSafely(dlUrl) },
+                            onBuildOrInstallGameApk = { proj -> viewModel.buildOrInstallGameApk(proj) }
                         )
                     }
 
@@ -680,7 +689,12 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             onTestGitHubConnection = { repoFullName, token ->
                                 viewModel.testGitHubConnection(repoFullName, token)
                             },
-                            onClearGitHubConfig = { viewModel.clearGitHubConfig() }
+                            onClearGitHubConfig = { viewModel.clearGitHubConfig() },
+                            bigGameBuildStatus = bigGameBuildStatus,
+                            gameExtrasMap = gameExtrasMap,
+                            resumableGameProjects = resumableGameProjects,
+                            onResumeBigGame = { slug -> viewModel.resumeBigGameBuild(slug) },
+                            onBuildOrInstallGameApk = { proj -> viewModel.buildOrInstallGameApk(proj) }
                         )
                     }
 
@@ -735,7 +749,8 @@ private fun JarvisRootScreen(viewModel: JarvisViewModel) {
                             onToggleAskOnline = { viewModel.setAskBeforeOnlineSearch(it) },
                             onToggleAskExternal = { viewModel.setAskBeforeExternalApp(it) },
                             onClearChatHistory = { viewModel.clearChatHistory() },
-                            onClearKnowledgeVault = { viewModel.clearAllNotes() }
+                            onClearKnowledgeVault = { viewModel.clearAllNotes() },
+                            onGamesGitHubRepoChange = { repo -> viewModel.setGamesGitHubRepo(repo) }
                         )
                     }
                 }

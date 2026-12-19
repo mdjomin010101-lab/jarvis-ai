@@ -6,6 +6,9 @@
     <files-path
         name="generated_media"
         path="generated_media/" />
+    <files-path
+        name="game_apks"
+        path="game_apks/" />
     <cache-path
         name="shared_cache"
         path="." />

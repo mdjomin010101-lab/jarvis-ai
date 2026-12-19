@@ -68,6 +68,8 @@ class WebProjectBuilder(
 
     fun getProjectsRootDir(): File = projectsRoot
 
+    fun getWebServer(): LocalWebServer = webServer
+
     fun refreshProjectsList() {
         val dirs = projectsRoot.listFiles()?.filter { it.isDirectory } ?: emptyList()
         val list = dirs.mapNotNull { dir ->

@@ -80,6 +80,7 @@ fun SettingsScreen(
     onToggleAskExternal: (Boolean) -> Unit,
     onClearChatHistory: () -> Unit,
     onClearKnowledgeVault: () -> Unit,
+    onGamesGitHubRepoChange: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -463,6 +464,45 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("সিস্টেম বাংলা TTS ভয়েস প্যাক সেটিংস")
+                    }
+                }
+            }
+
+            // Games APK GitHub Repository Card (uses existing saved GitHub token)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                var gamesRepoInput by remember(settings.gamesGitHubRepo) {
+                    mutableStateOf(settings.gamesGitHubRepo)
+                }
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Games APK GitHub Repository", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "বড় বা ছোট গেম থেকে ইনস্টলযোগ্য APK বানানোর জন্য আলাদা GitHub repo নাম দিন (যেমন: jarvis-games বা username/jarvis-games)। আগে সেভ করা GitHub টোকেনই ব্যবহৃত হবে।",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = gamesRepoInput,
+                        onValueChange = { gamesRepoInput = it },
+                        label = { Text("Games Repo (e.g. jarvis-games)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_games_github_repo_input")
+                    )
+                    Button(
+                        onClick = { onGamesGitHubRepoChange(gamesRepoInput.trim()) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_games_github_repo_save")
+                    ) {
+                        Text("Save Games Repository")
                     }
                 }
             }

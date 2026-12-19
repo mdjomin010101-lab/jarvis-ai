@@ -992,8 +992,10 @@ class ExampleRobolectricTest {
         val prefs = AppPreferences(context)
         val keyStore = SecureKeyStore(context)
 
-        // Default is fast Streaming Voice mode; user can toggle Gemini Live direct audio on/off cleanly
-        assertFalse("Default should use fast Streaming Voice mode", prefs.settings.value.liveVoiceMode)
+        // Default is Gemini Live direct audio mode; user can toggle between Live and Streaming Voice cleanly
+        assertTrue("Default should use Gemini Live direct audio mode", prefs.settings.value.liveVoiceMode)
+        prefs.setLiveVoiceMode(false)
+        assertFalse("liveVoiceMode should switch to false for classic Streaming Voice", prefs.settings.value.liveVoiceMode)
         prefs.setLiveVoiceMode(true)
         assertTrue("liveVoiceMode should switch to true for Gemini Live session", prefs.settings.value.liveVoiceMode)
 
@@ -1135,13 +1137,12 @@ class ExampleRobolectricTest {
                         if (msg.isEmpty()) continue
                         val obj = runCatching { JSONObject(msg) }.getOrNull() ?: continue
                         val rt = obj.optJSONObject("realtimeInput")
+                        val audioObj = rt?.optJSONObject("audio")
                         val chunks = rt?.optJSONArray("mediaChunks")
-                        if (chunks != null && chunks.length() > 0) {
-                            val first = chunks.getJSONObject(0)
-                            if (first.optString("mimeType").startsWith("audio/pcm;rate=16000")) {
-                                val pcm = android.util.Base64.decode(first.getString("data"), android.util.Base64.DEFAULT)
-                                receivedAudioChunks.add(pcm)
-                            }
+                        val chunkObj = audioObj ?: chunks?.optJSONObject(0)
+                        if (chunkObj != null && chunkObj.optString("mimeType").startsWith("audio/pcm;rate=16000")) {
+                            val pcm = android.util.Base64.decode(chunkObj.getString("data"), android.util.Base64.DEFAULT)
+                            receivedAudioChunks.add(pcm)
                         }
                         if (!replySent && receivedAudioChunks.size >= 3) {
                             replySent = true
@@ -1709,6 +1710,8 @@ class ExampleRobolectricTest {
                 firstSentenceEnqueuedLatch.countDown()
             }
 
+            // Explicitly select classic SpeechRecognizer + BanglaTtsManager streaming fallback for this test
+            vm.setLiveVoiceMode(false)
             // Start streaming voice session & flush main looper so SpeechRecognizer initializes once
             vm.startOrInterruptVoiceSession()
             org.robolectric.shadows.ShadowLooper.idleMainLooper()

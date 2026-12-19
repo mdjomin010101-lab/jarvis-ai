@@ -15,7 +15,9 @@ data class VoiceTurnTimingMetrics(
     val requestDispatchedMs: Long = 0L,
     val modelFirstTokenMs: Long = 0L,
     val firstSentenceReadyMs: Long = 0L,
+    val firstAudioQueuedMs: Long = 0L,
     val firstAudioMs: Long = 0L,
+    val connectionWarm: Boolean = false,
     val modelUsed: String = "",
     val cancelled: Boolean = false
 ) {
@@ -28,6 +30,15 @@ data class VoiceTurnTimingMetrics(
     val requestToFirstTokenMs: Long
         get() = if (modelFirstTokenMs > 0L && requestDispatchedMs > 0L) (modelFirstTokenMs - requestDispatchedMs).coerceAtLeast(0L) else -1L
 
+    val firstTokenToFirstSentenceMs: Long
+        get() = if (firstSentenceReadyMs > 0L && modelFirstTokenMs > 0L) (firstSentenceReadyMs - modelFirstTokenMs).coerceAtLeast(0L) else -1L
+
+    val firstSentenceToQueueMs: Long
+        get() = if (firstAudioQueuedMs > 0L && firstSentenceReadyMs > 0L) (firstAudioQueuedMs - firstSentenceReadyMs).coerceAtLeast(0L) else -1L
+
+    val queueToFirstAudioMs: Long
+        get() = if (firstAudioMs > 0L && firstAudioQueuedMs > 0L) (firstAudioMs - firstAudioQueuedMs).coerceAtLeast(0L) else -1L
+
     val firstTokenToFirstAudioMs: Long
         get() = if (firstAudioMs > 0L && modelFirstTokenMs > 0L) (firstAudioMs - modelFirstTokenMs).coerceAtLeast(0L) else -1L
 
@@ -35,11 +46,14 @@ data class VoiceTurnTimingMetrics(
         get() = if (firstAudioMs > 0L && endOfSpeechMs > 0L) (firstAudioMs - endOfSpeechMs).coerceAtLeast(0L) else -1L
 
     fun toLogSummary(): String {
-        return "reqId=$requestId mode=$mode model=${modelUsed.ifBlank { "default" }} " +
+        return "reqId=$requestId mode=$mode warm=$connectionWarm model=${modelUsed.ifBlank { "default" }} " +
             "utterance=\"${utterancePreview.take(36)}\" | " +
             "eos_to_transcript=${endOfSpeechToTranscriptMs}ms " +
             "transcript_to_req=${transcriptToRequestMs}ms " +
             "req_to_first_token=${requestToFirstTokenMs}ms " +
+            "token_to_sentence=${firstTokenToFirstSentenceMs}ms " +
+            "sentence_to_queue=${firstSentenceToQueueMs}ms " +
+            "queue_to_audio=${queueToFirstAudioMs}ms " +
             "first_token_to_audio=${firstTokenToFirstAudioMs}ms " +
             "TOTAL_EOS_TO_FIRST_AUDIO=${endOfSpeechToFirstAudioMs}ms"
     }

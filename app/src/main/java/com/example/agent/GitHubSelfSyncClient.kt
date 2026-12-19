@@ -497,6 +497,74 @@ class GitHubSelfSyncClient(
         }
     }
 
+    suspend fun upsertFileBytes(
+        config: GitHubRepoConfig,
+        token: String,
+        path: String,
+        contentBytes: ByteArray,
+        commitMessage: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanPath = path.trimStart('/')
+            val existingSha = runCatching {
+                val getReq = Request.Builder()
+                    .url("$baseUrl/repos/${config.owner}/${config.repo}/contents/$cleanPath?ref=${config.branch}")
+                    .withGitHubHeaders(token)
+                    .get()
+                    .build()
+                client.newCall(getReq).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else JSONObject(resp.body?.string().orEmpty()).optString("sha", "").ifBlank { null }
+                }
+            }.getOrNull()
+
+            val encoded = Base64.encodeToString(contentBytes, Base64.NO_WRAP)
+            val payload = JSONObject()
+                .put("message", commitMessage)
+                .put("content", encoded)
+                .put("branch", config.branch)
+            if (!existingSha.isNullOrBlank()) {
+                payload.put("sha", existingSha)
+            }
+
+            val putReq = Request.Builder()
+                .url("$baseUrl/repos/${config.owner}/${config.repo}/contents/$cleanPath")
+                .withGitHubHeaders(token)
+                .put(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+
+            client.newCall(putReq).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val apiMsg = runCatching { JSONObject(body).optString("message", "") }.getOrDefault("")
+                    throw IOException("Failed to upload $cleanPath (HTTP ${resp.code}): ${apiMsg.ifBlank { body.take(160) }}")
+                }
+                val commitSha = JSONObject(body).optJSONObject("commit")?.optString("sha", "").orEmpty()
+                commitSha.ifBlank { "committed" }
+            }
+        }
+    }
+
+    suspend fun fetchReleasesJson(
+        config: GitHubRepoConfig,
+        token: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/repos/${config.owner}/${config.repo}/releases?per_page=15")
+                .withGitHubHeaders(token)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IOException("Could not read releases (HTTP ${resp.code})")
+                }
+                body
+            }
+        }
+    }
+
     suspend fun waitForCiBuildVerification(
         config: GitHubRepoConfig,
         token: String,

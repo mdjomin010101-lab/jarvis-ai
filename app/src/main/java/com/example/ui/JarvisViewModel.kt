@@ -15,7 +15,13 @@ import com.example.agent.AppDiagnosticsMonitor
 import com.example.agent.AutonomousLearnerEngine
 import com.example.agent.AutonomousStudyState
 import com.example.agent.BackupRecord
+import com.example.agent.BigGameBuildEvent
+import com.example.agent.BigGameBuildStatus
+import com.example.agent.BigGameBuilder
 import com.example.agent.BuiltWebProject
+import com.example.agent.GameApkBuildState
+import com.example.agent.GameApkPublisher
+import com.example.agent.GameProjectExtras
 import com.example.agent.CallAndInterruptMonitor
 import com.example.agent.CleanableFileItem
 import com.example.agent.CorrectionAttemptResult
@@ -36,6 +42,9 @@ import com.example.agent.PhoneControlBridge
 import com.example.agent.PreUpdateDiagnosticReport
 import com.example.agent.ProblemPermissionDecision
 import com.example.agent.RecoveryStrategy
+import com.example.agent.AccessibilityAutoLoginDriver
+import com.example.agent.AutoLoginStepResult
+import com.example.agent.SafeAutoLoginHelper
 import com.example.agent.SelfCorrectionEngine
 import com.example.agent.SelfMaintenanceEngine
 import com.example.agent.StorageCleanupManager
@@ -45,6 +54,7 @@ import com.example.agent.VerifiedUpdateRecord
 import com.example.agent.WebBuildEvent
 import com.example.agent.WebProjectBuilder
 import com.example.agent.WebsiteSafetyChecker
+import com.example.agent.WebsiteSafetyResult
 import com.example.data.ai.AiReply
 import com.example.data.ai.AiRepository
 import com.example.data.ai.AiStreamEvent
@@ -57,6 +67,7 @@ import com.example.data.local.GitHubCredentialStore
 import com.example.data.local.GitHubRepoConfig
 import com.example.data.local.JarvisDatabase
 import com.example.data.local.JarvisRepository
+import com.example.data.local.LoginCredentialStore
 import com.example.data.local.KnowledgeNoteEntity
 import com.example.data.local.MediaAttachmentHelper
 import com.example.data.local.PendingAttachment
@@ -69,6 +80,7 @@ import com.example.voice.BanglaVoiceInputManager
 import com.example.voice.GeminiLiveVoiceManager
 import com.example.voice.JarvisVoiceForegroundService
 import com.example.voice.LiveVoiceState
+import com.example.voice.SpeechCoordinator
 import com.example.voice.TtsStatus
 import com.example.voice.VoiceFinalTranscript
 import com.example.voice.VoiceInputState
@@ -146,6 +158,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val repository = JarvisRepository(JarvisDatabase.getInstance(application).jarvisDao())
     private val preferences = AppPreferences(application)
     private val secureKeyStore = SecureKeyStore(application)
+    private val loginCredentialStore = LoginCredentialStore(application)
     val websiteSafetyChecker = WebsiteSafetyChecker(application, secureKeyStore, preferences)
     private val offlineDocCache = com.example.data.local.OfflineDocCache(application)
     private val docSearchService = DocSearchService(
@@ -176,6 +189,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val phoneControlBridge = PhoneControlBridge(application, websiteSafetyChecker)
     val storageCleanupManager = StorageCleanupManager(application)
     val webProjectBuilder = WebProjectBuilder(application, secureKeyStore, preferences, memoryNotesManager)
+    val bigGameBuilder = BigGameBuilder(webProjectBuilder, secureKeyStore, preferences, memoryNotesManager)
+    val gameApkPublisher = GameApkPublisher(application, gitHubSyncClient, gitHubStore, secureKeyStore, preferences)
     val selfMaintenance = SelfMaintenanceEngine(
         context = application,
         secureKeyStore = secureKeyStore,
@@ -198,11 +213,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val voiceInputManager = BanglaVoiceInputManager(application)
     val ttsManager = BanglaTtsManager(application)
     val liveVoiceManager = GeminiLiveVoiceManager(application, secureKeyStore, preferences)
+    val speechCoordinator = SpeechCoordinator(
+        ttsManager = ttsManager,
+        isLiveVoiceActiveProvider = ::isLiveChatActive,
+        isLiveVoiceSpeakingProvider = { liveVoiceManager.isSpeaking() },
+        isLiveAudioReadyProvider = { liveVoiceManager.isLiveAudioReady() },
+        liveNoticeSender = { liveVoiceManager.speakSystemNotice(it) },
+        liveInterruptHandler = { liveVoiceManager.interruptAssistantAndListen() },
+        onBeforeLocalTtsSpeak = {
+            if (!isLiveChatActive()) {
+                voiceInputManager.pauseForAssistantOutput()
+            }
+        }
+    )
 
     val hasApiKey: StateFlow<Boolean> = secureKeyStore.hasApiKey
     val userSettings: StateFlow<UserSettings> = preferences.settings
     val voiceInputState: StateFlow<VoiceInputState> = voiceInputManager.state
-    val ttsStatus: StateFlow<TtsStatus> = ttsManager.status
+    val ttsStatus: StateFlow<TtsStatus> = speechCoordinator.status
     val liveVoiceState: StateFlow<LiveVoiceState> = liveVoiceManager.state
     val liveUserTranscript: StateFlow<String> = liveVoiceManager.liveUserTranscript
     val liveAssistantTranscript: StateFlow<String> = liveVoiceManager.liveAssistantTranscript
@@ -241,6 +269,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _streamingGameCode = MutableStateFlow("")
     val streamingGameCode: StateFlow<String> = _streamingGameCode.asStateFlow()
+
+    private val _bigGameBuildStatus = MutableStateFlow(BigGameBuildStatus())
+    val bigGameBuildStatus: StateFlow<BigGameBuildStatus> = _bigGameBuildStatus.asStateFlow()
+
+    private val _gameExtrasMap = MutableStateFlow<Map<String, GameProjectExtras>>(emptyMap())
+    val gameExtrasMap: StateFlow<Map<String, GameProjectExtras>> = _gameExtrasMap.asStateFlow()
+
+    private val _resumableGameProjects = MutableStateFlow<List<Pair<String, String>>>(emptyList())
+    val resumableGameProjects: StateFlow<List<Pair<String, String>>> = _resumableGameProjects.asStateFlow()
 
     private val _storageStatus = MutableStateFlow(storageCleanupManager.getStorageStatus())
     val storageStatus: StateFlow<StorageStatus> = _storageStatus.asStateFlow()
@@ -389,26 +426,32 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
     init {
-        ttsManager.setSpeechRate(preferences.settings.value.speechRate)
+        refreshGameExtras()
+        speechCoordinator.setSpeechRate(preferences.settings.value.speechRate)
         voiceInputManager.setSensitivity(preferences.settings.value.voiceSensitivity)
         voiceInputManager.setPatientListeningEnabled(preferences.settings.value.patientListeningEnabled)
-        ttsManager.externalAudioSuppressor = { isLiveChatActive() }
-        ttsManager.setOnFirstAudioStartedListener { _, startedAtMs ->
+        liveVoiceManager.onLiveAudioStarted = { speechCoordinator.onLiveVoiceActivated() }
+        speechCoordinator.setOnFirstAudioStartedListener { _, startedAtMs ->
             onTtsFirstAudioStarted(startedAtMs)
         }
-        ttsManager.setOnQueueIdleListener {
+        speechCoordinator.setOnFirstSentenceQueuedListener { replyId, queuedAtMs ->
+            if (replyId == "voice_$activeVoiceRequestId" || replyId.startsWith("voice_${activeVoiceRequestId}_")) {
+                onFirstSentenceQueued(queuedAtMs)
+            }
+        }
+        speechCoordinator.setOnQueueIdleListener {
             if (!isLiveChatActive() && voiceInputManager.state.value is VoiceInputState.PausedForReply) {
                 voiceInputManager.resumeAfterAssistantOutput()
             }
         }
         voiceInputManager.setBargeInHandler(
             isAssistantSpeaking = {
-                ttsManager.isSpeakingOrRecent(graceMs = 350L) || activeVoiceReplyJob?.isActive == true
+                speechCoordinator.isSpeakingOrRecent(graceMs = 350L) || activeVoiceReplyJob?.isActive == true
             },
             isLikelySelfEcho = { candidate ->
                 isLikelySelfEchoText(
                     candidate = candidate,
-                    spokenReference = "${ttsManager.getLastSpokenSummary()} ${_streamingReplyText.value}"
+                    spokenReference = "${speechCoordinator.getLastSpokenSummary()} ${_streamingReplyText.value}"
                 )
             },
             onBargeIn = { trigger ->
@@ -554,7 +597,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val useLiveAudio = userSettings.value.liveVoiceMode || !voiceInputManager.isAvailable()
         if (!useLiveAudio) {
             liveVoiceManager.stopSession()
-            val isSpeakingOrReplying = ttsManager.status.value is TtsStatus.Speaking ||
+            val isSpeakingOrReplying = speechCoordinator.isAnyVoiceSpeaking() ||
                 activeVoiceReplyJob?.isActive == true ||
                 activeGenerationJob?.isActive == true
 
@@ -616,7 +659,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _backgroundVoiceActive.value = false
         liveVoiceManager.stopSession()
         voiceInputManager.stopSession()
-        ttsManager.stop()
+        speechCoordinator.stopAll("stop_session")
         JarvisVoiceForegroundService.stopService(getApplication())
     }
 
@@ -630,7 +673,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _streamingReplyText.value = ""
         _generationStatusText.value = ""
         _isGenerating.value = false
-        ttsManager.stop()
+        speechCoordinator.stopAll(trigger)
         _voiceTurnTiming.value?.let { prev ->
             if (prev.firstAudioMs == 0L && !prev.cancelled) {
                 _voiceTurnTiming.value = prev.copy(cancelled = true)
@@ -640,6 +683,20 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             requestId = activeVoiceRequestId,
             stage = "barge_in_cancelled_reply",
             detail = trigger
+        )
+    }
+
+    private fun onFirstSentenceQueued(queuedAtMs: Long) {
+        val current = _voiceTurnTiming.value ?: return
+        if (current.requestId != activeVoiceRequestId || current.firstAudioQueuedMs > 0L || current.cancelled) {
+            return
+        }
+        val updated = current.copy(firstAudioQueuedMs = queuedAtMs)
+        _voiceTurnTiming.value = updated
+        VoiceTimingLogger.logStage(
+            requestId = updated.requestId,
+            stage = "first_audio_queued",
+            deltaFromEndOfSpeechMs = (queuedAtMs - updated.endOfSpeechMs).coerceAtLeast(0L)
         )
     }
 
@@ -664,8 +721,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         if (cleanText.isBlank()) return
 
         // Suppress residual self-echo from TTS speaker playback
-        val spokenRef = "${ttsManager.getLastSpokenSummary()} ${_streamingReplyText.value}"
-        if (ttsManager.isSpeakingOrRecent(graceMs = 300L) && isLikelySelfEchoText(cleanText, spokenRef)) {
+        val spokenRef = "${speechCoordinator.getLastSpokenSummary()} ${_streamingReplyText.value}"
+        if (speechCoordinator.isSpeakingOrRecent(graceMs = 300L) && isLikelySelfEchoText(cleanText, spokenRef)) {
             VoiceTimingLogger.logStage(
                 requestId = transcript.requestId,
                 stage = "ignored_self_echo",
@@ -705,7 +762,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         activeGenerationJob?.cancel()
         activeGenerationJob = null
         cancelSpeculativePrefetch()
-        ttsManager.stop()
+        speechCoordinator.stopAll("new_utterance")
         _assistantError.value = null
         _streamingReplyText.value = ""
         _generationStatusText.value = ""
@@ -717,7 +774,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             mode = "fast_streaming",
             utterancePreview = cleanText,
             endOfSpeechMs = eosMs,
-            transcriptReadyMs = transcriptMs
+            transcriptReadyMs = transcriptMs,
+            connectionWarm = preferences.settings.value.verifiedModelId.isNotBlank()
         )
         VoiceTimingLogger.logStage(
             requestId = reqId,
@@ -803,10 +861,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 deltaFromEndOfSpeechMs = (dispatchedMs - eosMs).coerceAtLeast(0L)
             )
 
+            val replyId = "voice_$reqId"
             try {
                 if (shouldSpeak && reqId == activeVoiceRequestId) {
-                    ttsManager.beginStreamedReply()
-                    ttsStarted = true
+                    ttsStarted = speechCoordinator.beginReply(replyId)
                 }
 
                 aiRepository.streamFastVoiceReply(
@@ -854,7 +912,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                         )
                                     }
                                     sentenceIndex++
-                                    ttsManager.speakStreamSentence(sentence, "voice_${reqId}_$sentenceIndex")
+                                    speechCoordinator.enqueueSentence(replyId, sentence, "voice_${reqId}_$sentenceIndex")
                                 }
                             }
                         }
@@ -884,9 +942,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                         )
                                     }
                                     sentenceIndex++
-                                    ttsManager.speakStreamSentence(remaining, "voice_${reqId}_$sentenceIndex")
+                                    speechCoordinator.enqueueSentence(replyId, remaining, "voice_${reqId}_$sentenceIndex")
                                 }
-                                ttsManager.finishStreamedReply()
+                                speechCoordinator.finishReply(replyId)
                             }
 
                             // Persist conversation cleanly in background so audio starts unobstructed
@@ -907,7 +965,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         is AiStreamEvent.Error -> {
                             if (reqId != activeVoiceRequestId) return@collect
                             _streamingReplyText.value = ""
-                            if (ttsStarted) ttsManager.stop()
+                            if (ttsStarted) speechCoordinator.cancelReply(replyId)
                             _assistantError.value = event.message
                         }
                     }
@@ -915,12 +973,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: CancellationException) {
                 _streamingReplyText.value = ""
                 if (ttsStarted && reqId != activeVoiceRequestId) {
-                    ttsManager.stop()
+                    speechCoordinator.cancelReply(replyId)
                 }
                 throw e
             } catch (e: Exception) {
                 _streamingReplyText.value = ""
-                if (ttsStarted) ttsManager.stop()
+                if (ttsStarted) speechCoordinator.cancelReply(replyId)
                 _assistantError.value = e.localizedMessage ?: "ভয়েস উত্তর তৈরি করা যায়নি।"
             }
         }
@@ -952,9 +1010,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         if (canUseLocalTts() && reqId == activeVoiceRequestId) {
-            ttsManager.beginStreamedReply()
-            ttsManager.speakStreamSentence(replyText, "voice_${reqId}_status")
-            ttsManager.finishStreamedReply()
+            val replyId = "voice_${reqId}_status"
+            if (speechCoordinator.beginReply(replyId)) {
+                speechCoordinator.enqueueSentence(replyId, replyText, replyId)
+                speechCoordinator.finishReply(replyId)
+            }
         }
     }
 
@@ -1156,7 +1216,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
         // Interrupt any prior generation/TTS cleanly
         activeGenerationJob?.cancel()
-        ttsManager.stop()
+        speechCoordinator.stopAll("new_chat_message")
         if (!isLiveChatActive()) {
             voiceInputManager.pauseForAssistantOutput()
         }
@@ -1171,6 +1231,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             val sentenceBuffer = StringBuilder()
             var insideCodeFence = false
             var ttsStarted = false
+            var activeChatReplyId: String? = null
 
             try {
                 val displayUserText = text.ifBlank {
@@ -1236,7 +1297,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                         if (shouldSpeak && !isLiveChatActive()) {
-                            ttsManager.speak(media.captionText, utteranceId = "msg_$savedId")
+                            speechCoordinator.speakOnce("msg_$savedId", media.captionText)
                         }
                     }.onFailure { err ->
                         _assistantError.value = err.message ?: "ছবি এডিট বা তৈরি করা যায়নি।"
@@ -1276,7 +1337,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                         if (shouldSpeak && !isLiveChatActive()) {
-                            ttsManager.speak(media.captionText, utteranceId = "msg_$savedId")
+                            speechCoordinator.speakOnce("msg_$savedId", media.captionText)
                         }
                     }.onFailure { err ->
                         _assistantError.value = err.message ?: "ভিডিও তৈরি করা যায়নি।"
@@ -1313,7 +1374,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 )
                             )
                             if (shouldSpeak && !isLiveChatActive()) {
-                                ttsManager.speak(media.captionText, utteranceId = "msg_$savedId")
+                                speechCoordinator.speakOnce("msg_$savedId", media.captionText)
                             }
                         }.onFailure { err ->
                             _assistantError.value = err.message ?: "ছবি এডিট করা যায়নি।"
@@ -1327,9 +1388,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 // Branch 4: Standard & Multimodal Gemini Streaming Chat (Text + Image/Video/Audio/Files + Tool Calling)
+                val chatReplyId = "stream_$userMsgId"
+                activeChatReplyId = chatReplyId
+                var chatSentenceIndex = 0
                 if (shouldSpeak) {
-                    ttsManager.beginStreamedReply()
-                    ttsStarted = true
+                    ttsStarted = speechCoordinator.beginReply(chatReplyId)
                 }
 
                 var completed = false
@@ -1371,7 +1434,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                                 if (!insideCodeFence) {
                                     sentenceBuffer.append(event.delta)
                                     drainCompletedSentences(sentenceBuffer) { sentence ->
-                                        ttsManager.speakStreamSentence(sentence, "stream_$userMsgId")
+                                        chatSentenceIndex++
+                                        speechCoordinator.enqueueSentence(chatReplyId, sentence, "${chatReplyId}_$chatSentenceIndex")
                                     }
                                 }
                             }
@@ -1395,9 +1459,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                             if (shouldSpeak && !isLiveChatActive()) {
                                 val remaining = sentenceBuffer.toString().trim()
                                 if (remaining.isNotBlank() && !remaining.contains("```")) {
-                                    ttsManager.speakStreamSentence(remaining, "msg_$savedMsgId")
+                                    chatSentenceIndex++
+                                    speechCoordinator.enqueueSentence(chatReplyId, remaining, "msg_${savedMsgId}_$chatSentenceIndex")
                                 }
-                                ttsManager.finishStreamedReply()
+                                speechCoordinator.finishReply(chatReplyId)
                             } else if (!isLiveChatActive()) {
                                 voiceInputManager.resumeAfterAssistantOutput()
                             }
@@ -1406,7 +1471,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         is AiStreamEvent.Error -> {
                             _streamingReplyText.value = ""
                             _generationStatusText.value = ""
-                            if (ttsStarted) ttsManager.stop()
+                            if (ttsStarted) speechCoordinator.cancelReply(chatReplyId)
                             _assistantError.value = event.message
                             // Log genuine runtime API errors in diagnostics without silent fixing (Rule 9)
                             if (hasApiKey.value && !event.message.contains("ইন্টারনেট সংযোগ নেই")) {
@@ -1425,7 +1490,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 if (!completed && _assistantError.value == null) {
-                    if (ttsStarted) ttsManager.finishStreamedReply()
+                    if (ttsStarted) speechCoordinator.finishReply(chatReplyId)
                     if (!isLiveChatActive()) {
                         voiceInputManager.resumeAfterAssistantOutput()
                     }
@@ -1433,12 +1498,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: CancellationException) {
                 _streamingReplyText.value = ""
                 _generationStatusText.value = ""
-                if (ttsStarted) ttsManager.stop()
+                val replyIdToCancel = activeChatReplyId
+                if (ttsStarted && replyIdToCancel != null) {
+                    speechCoordinator.cancelReply(replyIdToCancel)
+                }
                 throw e
             } catch (e: Exception) {
                 _streamingReplyText.value = ""
                 _generationStatusText.value = ""
-                if (ttsStarted) ttsManager.stop()
+                if (ttsStarted) speechCoordinator.stopAll("chat_error")
                 _assistantError.value = e.localizedMessage ?: "উত্তর তৈরি করতে সমস্যা হয়েছে।"
                 voiceInputManager.stopSession()
             } finally {
@@ -1897,29 +1965,55 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
             JarvisModelTools.TOOL_BUILD_APP_OR_GAME -> {
                 val prompt = args.optString("prompt", "").trim()
-                var built: BuiltWebProject? = null
-                var errMsg: String? = null
-                val done = withTimeoutOrNull(45_000L) {
-                    webProjectBuilder.streamBuildWebProject(prompt).collect { ev ->
-                        when (ev) {
-                            is WebBuildEvent.Completed -> built = ev.project
-                            is WebBuildEvent.Error -> errMsg = ev.message
-                            else -> Unit
-                        }
+                if (BigGameBuilder.isBigGameRequest(prompt)) {
+                    var bigBuilt: BuiltWebProject? = null
+                    var bigReport = ""
+                    var bigErr: String? = null
+                    runBigGameBuildInternal(prompt, resumeSlug = null, saveUserMessage = false) { built, report, err ->
+                        bigBuilt = built
+                        bigReport = report
+                        bigErr = err
                     }
-                    true
-                } ?: false
-                val builtProject = built
-                if (done && builtProject != null) {
-                    JSONObject()
-                        .put("ok", true)
-                        .put("title", builtProject.title)
-                        .put("playUrl", builtProject.url)
-                        .put("downloadUrl", builtProject.downloadUrl)
+                    val proj = bigBuilt
+                    if (proj != null) {
+                        JSONObject()
+                            .put("ok", true)
+                            .put("isBigGame", true)
+                            .put("title", proj.title)
+                            .put("playUrl", proj.url)
+                            .put("downloadUrl", "${proj.url}?zip=1")
+                            .put("report", bigReport)
+                    } else {
+                        JSONObject()
+                            .put("ok", false)
+                            .put("error", bigErr ?: "Big game build did not complete.")
+                    }
                 } else {
-                    JSONObject()
-                        .put("ok", false)
-                        .put("error", errMsg ?: "App/game build timed out.")
+                    var built: BuiltWebProject? = null
+                    var errMsg: String? = null
+                    val done = withTimeoutOrNull(45_000L) {
+                        webProjectBuilder.streamBuildWebProject(prompt).collect { ev ->
+                            when (ev) {
+                                is WebBuildEvent.Completed -> built = ev.project
+                                is WebBuildEvent.Error -> errMsg = ev.message
+                                else -> Unit
+                            }
+                        }
+                        true
+                    } ?: false
+                    val builtProject = built
+                    if (done && builtProject != null) {
+                        refreshGameExtras()
+                        JSONObject()
+                            .put("ok", true)
+                            .put("title", builtProject.title)
+                            .put("playUrl", builtProject.url)
+                            .put("downloadUrl", builtProject.downloadUrl)
+                    } else {
+                        JSONObject()
+                            .put("ok", false)
+                            .put("error", errMsg ?: "App/game build timed out.")
+                    }
                 }
             }
 
@@ -2714,13 +2808,27 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             if (safety.isVerifiedHttpsSafe) {
                 speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_SAFE)
                 _pendingExternalUrl.value = safety.checkedUrl
-                _pendingExternalActionDescription.value =
+                _pendingExternalActionDescription.value = if (safety.requiresHumanVerification) {
+                    "নিরাপদ লগইন সাইট যাচাই সম্পন্ন (${safety.checkedUrl})। ক্যাপচা/ওটিপি/হিউম্যান চেক রয়েছে — অনুগ্রহ করে সেটি নিজে সম্পন্ন করুন।"
+                } else {
                     "নিরাপদ সাইট যাচাই সম্পন্ন (${safety.checkedUrl})। Chrome ব্রাউজার খুলতে নিচে ট্যাপ করুন।"
+                }
+                if (safety.requiresHumanVerification) {
+                    postAssistantSystemNote(safety.reason, speak = canUseLocalTts())
+                }
                 return JSONObject()
                     .put("ok", true)
                     .put("safeUrl", safety.checkedUrl)
                     .put("awaitingScreenTap", true)
-                    .put("message", "Site verified safe. Waiting for the user to confirm and tap on screen to open Chrome.")
+                    .put("requiresHumanVerification", safety.requiresHumanVerification)
+                    .put(
+                        "message",
+                        if (safety.requiresHumanVerification) {
+                            "Safe login site verified, but a CAPTCHA, phone code, or human check requires the user to complete that step."
+                        } else {
+                            "Site verified safe. Waiting for the user to confirm and tap on screen to open Chrome."
+                        }
+                    )
             } else {
                 speakOutLoudAlways(WebsiteSafetyChecker.SPEECH_SITE_UNSAFE)
             }
@@ -2728,6 +2836,48 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         return JSONObject()
             .put("ok", false)
             .put("error", "Checked sites were unsafe, phishing, or suspicious, so browser was NOT opened.")
+    }
+
+    fun hasSavedLoginCredentials(): Boolean = loginCredentialStore.hasSavedCredentials()
+
+    fun saveLoginCredentials(email: String, password: String): Boolean {
+        return loginCredentialStore.saveCredentials(email, password)
+    }
+
+    fun clearLoginCredentials() {
+        loginCredentialStore.clearCredentials()
+    }
+
+    /**
+     * Attempts safe automatic login ONLY after [websiteSafetyChecker] returns a verified safe HTTPS result.
+     * Stops immediately for CAPTCHA, phone code (OTP/2FA), or human checks, and NEVER logs or displays credentials.
+     */
+    fun performSafeAutoLoginIfVerified(safetyResult: WebsiteSafetyResult): AutoLoginStepResult {
+        val creds = loginCredentialStore.getCredentials()
+        val driver = JarvisAccessibilityService.instance?.let { AccessibilityAutoLoginDriver(it) }
+        val result = SafeAutoLoginHelper.performSafeAutoLogin(
+            safetyResult = safetyResult,
+            savedEmail = creds?.email,
+            savedPassword = creds?.password,
+            driver = driver
+        )
+        when (result) {
+            is AutoLoginStepResult.StoppedForHumanCheck -> {
+                postAssistantSystemNote(result.reason, speak = canUseLocalTts())
+            }
+            is AutoLoginStepResult.BlockedUnsafe -> {
+                postAssistantSystemNote(
+                    "নিরাপত্তা যাচাইয়ে লগইন পেজটি ব্লক করা হয়েছে: ${result.reason}",
+                    speak = canUseLocalTts()
+                )
+            }
+            is AutoLoginStepResult.Completed -> {
+                postAssistantSystemNote(result.message, speak = false)
+            }
+            is AutoLoginStepResult.NoCredentialsSaved,
+            is AutoLoginStepResult.Unavailable -> Unit
+        }
+        return result
     }
 
     companion object {
@@ -2760,15 +2910,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun speakMessage(message: ChatMessageEntity) {
         if (isLiveChatActive()) {
-            ttsManager.stop()
+            speechCoordinator.onLiveVoiceActivated()
             return
         }
-        voiceInputManager.pauseForAssistantOutput()
-        ttsManager.speak(message.text, utteranceId = "msg_${message.id}")
+        speechCoordinator.speakOnce("msg_${message.id}", message.text)
     }
 
     fun stopSpeaking() {
-        ttsManager.stop()
+        speechCoordinator.stopAll("user_stop")
         if (!isLiveChatActive()) {
             voiceInputManager.resumeAfterAssistantOutput()
         }
@@ -2781,7 +2930,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun clearChatHistory() {
         viewModelScope.launch {
             activeGenerationJob?.cancel()
-            ttsManager.stop()
+            speechCoordinator.stopAll("clear_chat")
             repository.clearMessages()
             _snackbarMessage.value = "কথোপকথনের ইতিহাস মুছে ফেলা হয়েছে।"
         }
@@ -2990,7 +3139,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun setLiveVoiceMode(enabled: Boolean) {
         preferences.setLiveVoiceMode(enabled)
         if (enabled) {
-            ttsManager.stop()
+            speechCoordinator.onLiveVoiceActivated()
             voiceInputManager.stopSession()
         } else {
             liveVoiceManager.stopSession()
@@ -2999,7 +3148,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun setSpeechRate(rate: Float) {
         preferences.setSpeechRate(rate)
-        ttsManager.setSpeechRate(rate)
+        speechCoordinator.setSpeechRate(rate)
     }
     fun setVoiceSensitivity(sensitivity: Float) {
         preferences.setVoiceSensitivity(sensitivity)
@@ -3035,7 +3184,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         _isGenerating.value = false
         _streamingReplyText.value = ""
         voiceInputManager.stopSession()
-        ttsManager.stop()
+        speechCoordinator.onLiveVoiceActivated()
 
         _backgroundVoiceActive.value = true
         JarvisVoiceForegroundService.startOrUpdate(
@@ -3969,15 +4118,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private fun speakOutLoudAlways(text: String) {
         val clean = text.trim()
         if (clean.isBlank()) return
-        if (liveVoiceManager.isLiveAudioReady()) {
-            val sent = liveVoiceManager.speakSystemNotice(clean)
-            if (sent) return
-        }
-        voiceInputManager.pauseForAssistantOutput()
-        ttsManager.speak(
-            rawText = clean,
-            utteranceId = "selfcorr_${System.currentTimeMillis()}",
-            forceOutLoud = true
+        speechCoordinator.speakOnce(
+            replyId = "notice_${clean.hashCode()}_${System.currentTimeMillis() / 1500L}",
+            text = clean,
+            forceOutLoud = true,
+            allowViaLive = true
         )
     }
 
@@ -4002,8 +4147,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
             if (speak && !isLiveChatActive()) {
-                voiceInputManager.pauseForAssistantOutput()
-                ttsManager.speak(text, utteranceId = "agent_$id")
+                speechCoordinator.speakOnce("agent_$id", text)
             }
         }
     }
@@ -4148,6 +4292,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             postAssistantSystemNote(err, speak = false)
             return
         }
+        if (BigGameBuilder.isBigGameRequest(prompt)) {
+            runBigGameBuildInternal(prompt, resumeSlug = null, saveUserMessage = saveUserMessage)
+            return
+        }
         if (saveUserMessage) {
             repository.saveMessage(ChatMessageEntity(role = "user", text = prompt))
         }
@@ -4181,6 +4329,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
             val primaryBuilt = completedProject
             if (finishedInTime && primaryBuilt != null) {
+                refreshGameExtras()
                 _isBuildingWebProject.value = false
                 val cacheTag = if (completedFromCache) " (ক্যাশ থেকে দ্রুত লোড)" else ""
                 val msg = "আপনার \"${primaryBuilt.title}\" গেম/অ্যাপ তৈরি হয়ে গেছে$cacheTag!\nখেলতে ওপেন করুন: ${primaryBuilt.url}\nডাউনলোড লিংক: ${primaryBuilt.downloadUrl}"
@@ -4270,6 +4419,178 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             _isBuildingWebProject.value = false
             _streamingGameCode.value = ""
         }
+    }
+
+    fun setGamesGitHubRepo(repoName: String) {
+        preferences.setGamesGitHubRepo(repoName)
+    }
+
+    fun refreshGameExtras() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _gameExtrasMap.value = bigGameBuilder.readProjectExtrasMap()
+            _resumableGameProjects.value = bigGameBuilder.listResumableProjects()
+        }
+    }
+
+    fun resumeBigGameBuild(slug: String) {
+        if (_isBuildingWebProject.value) return
+        launchBackgroundTask("Resume Big Game") {
+            runBigGameBuildInternal(userPrompt = "", resumeSlug = slug, saveUserMessage = false)
+        }
+    }
+
+    private suspend fun runBigGameBuildInternal(
+        userPrompt: String,
+        resumeSlug: String?,
+        saveUserMessage: Boolean,
+        onResult: ((BuiltWebProject?, String, String?) -> Unit)? = null
+    ) {
+        if (saveUserMessage && userPrompt.isNotBlank()) {
+            repository.saveMessage(ChatMessageEntity(role = "user", text = userPrompt))
+        }
+        _isBuildingWebProject.value = true
+        _bigGameBuildStatus.value = BigGameBuildStatus(isActive = true, message = "গেম প্ল্যান প্রস্তুত করা হচ্ছে...")
+        var finishedProject: BuiltWebProject? = null
+        var finishedReport = ""
+        var failureMsg: String? = null
+        try {
+            bigGameBuilder.buildOrResume(userPrompt, resumeSlug).collect { ev ->
+                when (ev) {
+                    is BigGameBuildEvent.Planning -> {
+                        _bigGameBuildStatus.value = _bigGameBuildStatus.value.copy(isActive = true, message = ev.message)
+                    }
+                    is BigGameBuildEvent.PlanReady -> {
+                        val tag = if (ev.resumed) "আগের জায়গা থেকে চালু হচ্ছে" else "প্ল্যান তৈরি হয়েছে"
+                        _bigGameBuildStatus.value = BigGameBuildStatus(
+                            isActive = true,
+                            slug = ev.slug,
+                            totalSteps = ev.plan.files.size,
+                            message = "$tag: ${ev.plan.title} (${ev.plan.files.size} files)"
+                        )
+                    }
+                    is BigGameBuildEvent.AssetProgress -> {
+                        _bigGameBuildStatus.value = _bigGameBuildStatus.value.copy(
+                            isActive = true,
+                            currentFile = ev.assetPath,
+                            message = ev.message
+                        )
+                    }
+                    is BigGameBuildEvent.StepProgress -> {
+                        _bigGameBuildStatus.value = _bigGameBuildStatus.value.copy(
+                            isActive = true,
+                            stepIndex = ev.stepIndex,
+                            totalSteps = ev.totalSteps,
+                            currentFile = ev.filePath,
+                            message = ev.message
+                        )
+                    }
+                    is BigGameBuildEvent.StepRetrying -> {
+                        _bigGameBuildStatus.value = _bigGameBuildStatus.value.copy(
+                            isActive = true,
+                            stepIndex = ev.stepIndex,
+                            totalSteps = ev.totalSteps,
+                            currentFile = ev.filePath,
+                            message = "Step ${ev.stepIndex} of ${ev.totalSteps}, retrying ${ev.filePath} (${ev.attempt}/2)"
+                        )
+                    }
+                    is BigGameBuildEvent.Finalizing -> {
+                        _bigGameBuildStatus.value = _bigGameBuildStatus.value.copy(isActive = true, message = ev.message)
+                    }
+                    is BigGameBuildEvent.Completed -> {
+                        finishedProject = ev.project
+                        finishedReport = ev.reportText
+                        _bigGameBuildStatus.value = BigGameBuildStatus(isActive = false, message = ev.reportText)
+                        refreshGameExtras()
+                        val msg = "${ev.reportText}\nখেলতে ও পরীক্ষা করতে: ${ev.project.url}"
+                        _snackbarMessage.value = "গেম তৈরি সম্পন্ন: ${ev.project.title}"
+                        postAssistantSystemNote(msg, speak = canUseLocalTts())
+                    }
+                    is BigGameBuildEvent.Error -> {
+                        failureMsg = ev.message
+                        _bigGameBuildStatus.value = BigGameBuildStatus(
+                            isActive = false,
+                            message = ev.message,
+                            resumableSlug = ev.canResumeSlug
+                        )
+                        refreshGameExtras()
+                        _snackbarMessage.value = ev.message
+                        postAssistantSystemNote(ev.message, speak = false)
+                    }
+                }
+            }
+        } finally {
+            _isBuildingWebProject.value = false
+            onResult?.invoke(finishedProject, finishedReport, failureMsg)
+        }
+    }
+
+    fun buildOrInstallGameApk(project: BuiltWebProject) {
+        val currentExtras = _gameExtrasMap.value[project.slug]
+        val currentApkState = currentExtras?.apkState ?: GameApkBuildState.Idle
+        when (currentApkState) {
+            is GameApkBuildState.Ready -> {
+                launchBackgroundTask("Install Game APK") {
+                    val res = gameApkPublisher.downloadAndLaunchInstaller(
+                        slug = project.slug,
+                        apkState = currentApkState,
+                        onStatus = { status -> _snackbarMessage.value = status }
+                    )
+                    res.onFailure { err ->
+                        val msg = err.message ?: "APK ইনস্টল শুরু করা যায়নি।"
+                        _snackbarMessage.value = msg
+                        postAssistantSystemNote(msg, speak = false)
+                    }
+                }
+            }
+            is GameApkBuildState.TooLarge -> {
+                _snackbarMessage.value = currentApkState.reason
+                postAssistantSystemNote(currentApkState.reason, speak = false)
+            }
+            is GameApkBuildState.Building -> Unit
+            else -> {
+                val projectDir = File(webProjectBuilder.getProjectsRootDir(), project.slug)
+                if (!projectDir.isDirectory) {
+                    _snackbarMessage.value = "গেম প্রজেক্ট ফোল্ডার পাওয়া যায়নি।"
+                    return
+                }
+                launchBackgroundTask("Build Game APK") {
+                    updateGameApkState(project.slug, GameApkBuildState.Building("GitHub-এ প্রস্তুত করা হচ্ছে..."))
+                    val finalState = gameApkPublisher.publishAndBuildGameApk(
+                        projectDir = projectDir,
+                        slug = project.slug,
+                        title = project.title,
+                        onProgress = { status ->
+                            updateGameApkState(project.slug, GameApkBuildState.Building(status))
+                        }
+                    )
+                    bigGameBuilder.saveApkStateToMeta(project.slug, finalState)
+                    updateGameApkState(project.slug, finalState)
+                    when (finalState) {
+                        is GameApkBuildState.Ready -> {
+                            val msg = "\"${project.title}\" এর APK তৈরি হয়ে গেছে! ইনস্টল করতে Install APK বাটনে ট্যাপ করুন।"
+                            _snackbarMessage.value = msg
+                            postAssistantSystemNote(msg, speak = canUseLocalTts())
+                        }
+                        is GameApkBuildState.TooLarge -> {
+                            _snackbarMessage.value = finalState.reason
+                            postAssistantSystemNote(finalState.reason, speak = false)
+                        }
+                        is GameApkBuildState.Failed -> {
+                            _snackbarMessage.value = finalState.errorMessage
+                            postAssistantSystemNote(finalState.errorMessage, speak = false)
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateGameApkState(slug: String, apkState: GameApkBuildState) {
+        val current = _gameExtrasMap.value.toMutableMap()
+        val base = current[slug] ?: GameProjectExtras(slug = slug)
+        current[slug] = base.copy(apkState = apkState)
+        _gameExtrasMap.value = current
     }
 
     // ---- Rule 7-10 Self-Updating, Feature Suggestions & Problem Fixing ----
@@ -4850,7 +5171,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         webProjectBuilder.shutdown()
         liveVoiceManager.destroy()
         voiceInputManager.destroy()
-        ttsManager.shutdown()
+        speechCoordinator.shutdown()
         JarvisVoiceForegroundService.stopService(getApplication())
     }
 }

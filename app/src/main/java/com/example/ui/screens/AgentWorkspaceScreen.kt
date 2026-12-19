@@ -66,15 +66,18 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.agent.AutonomousStudyState
 import com.example.agent.BackupRecord
+import com.example.agent.BigGameBuildStatus
 import com.example.agent.BuiltWebProject
 import com.example.agent.CleanableFileItem
 import com.example.agent.DetectedProblem
 import com.example.agent.FeatureSuggestion
+import com.example.agent.GameProjectExtras
 import com.example.agent.MaintenanceStatus
 import com.example.agent.PauseReason
 import com.example.agent.StorageStatus
 import com.example.data.local.GitHubRepoConfig
 import com.example.ui.GitHubTestState
+import com.example.ui.components.GameActionButtonsRow
 import com.example.ui.components.SelfMaintenanceSection
 import com.example.ui.theme.JarvisAmber
 import com.example.ui.theme.JarvisCyan
@@ -125,6 +128,11 @@ fun AgentWorkspaceScreen(
     onSaveGitHubRepoAndToken: (repoFullName: String, token: String) -> Unit,
     onTestGitHubConnection: (repoFullName: String, token: String) -> Unit,
     onClearGitHubConfig: () -> Unit,
+    bigGameBuildStatus: BigGameBuildStatus = BigGameBuildStatus(),
+    gameExtrasMap: Map<String, GameProjectExtras> = emptyMap(),
+    resumableGameProjects: List<Pair<String, String>> = emptyList(),
+    onResumeBigGame: (String) -> Unit = {},
+    onBuildOrInstallGameApk: (BuiltWebProject) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -700,6 +708,64 @@ fun AgentWorkspaceScreen(
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
 
+                    if (bigGameBuildStatus.isActive && bigGameBuildStatus.message.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("big_game_progress_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = bigGameBuildStatus.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                if (bigGameBuildStatus.totalSteps > 0) {
+                                    LinearProgressIndicator(
+                                        progress = {
+                                            (bigGameBuildStatus.stepIndex.toFloat() / bigGameBuildStatus.totalSteps.toFloat())
+                                                .coerceIn(0f, 1f)
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    resumableGameProjects.forEach { (slug, title) ->
+                        Surface(
+                            color = JarvisAmber.copy(alpha = 0.14f),
+                            shape = MaterialTheme.shapes.small,
+                            border = BorderStroke(1.dp, JarvisAmber.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "অসমাপ্ত গেম: $title",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedButton(
+                                    onClick = { onResumeBigGame(slug) },
+                                    enabled = !isBuildingWebProject,
+                                    modifier = Modifier.testTag("resume_big_game_$slug")
+                                ) {
+                                    Text("Resume")
+                                }
+                            }
+                        }
+                    }
+
                     if (isBuildingWebProject && streamingGameCode.isNotBlank()) {
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -722,32 +788,51 @@ fun AgentWorkspaceScreen(
                     }
 
                     builtProjects.forEach { proj ->
+                        val extras = gameExtrasMap[proj.slug]
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                             shape = MaterialTheme.shapes.small,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(proj.title, style = MaterialTheme.typography.titleSmall)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     Text(
-                                        text = proj.url,
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                                        color = JarvisCyan
+                                        text = proj.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (extras != null && extras.totalSizeBytes > 0L) {
+                                        Text(
+                                            text = buildString {
+                                                if (extras.isBigGame) append("Multi-file • ")
+                                                append(formatBytes(extras.totalSizeBytes))
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = JarvisCyan
+                                        )
+                                    }
+                                }
+                                if (extras != null && extras.summaryNote.isNotBlank()) {
+                                    Text(
+                                        text = extras.summaryNote,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                OutlinedButton(onClick = { onOpenBuiltUrl(proj.downloadUrl) }) {
-                                    Text("ডাউনলোড")
-                                }
-                                Button(onClick = { onOpenBuiltUrl(proj.url) }) {
-                                    Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.size(6.dp))
-                                    Text("চালান")
-                                }
+                                GameActionButtonsRow(
+                                    project = proj,
+                                    extras = extras,
+                                    onPlay = { onOpenBuiltUrl(proj.url) },
+                                    onDownload = { dlUrl -> onOpenBuiltUrl(dlUrl) },
+                                    onBuildOrInstallApk = { onBuildOrInstallGameApk(proj) }
+                                )
                             }
                         }
                     }

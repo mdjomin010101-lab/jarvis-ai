@@ -71,16 +71,36 @@ class LocalWebServer(private val rootDir: File) {
                 val rawPath = fullTarget.substringBefore("?")
                 val query = fullTarget.substringAfter("?", "")
                 val isDownload = query.contains("download=1")
+                val isZip = query.contains("zip=1")
                 val decoded = URLDecoder.decode(rawPath, "UTF-8").trimStart('/')
                 val relPath = if (decoded.isBlank()) "index.html" else decoded
 
                 val rootCanon = rootDir.canonicalFile
                 var target = File(rootCanon, relPath).canonicalFile
+                val out = sock.getOutputStream()
+
+                if (isZip) {
+                    val projectDir = when {
+                        target.isDirectory && target.path.startsWith(rootCanon.path + File.separator) -> target
+                        target.isFile && target.path.startsWith(rootCanon.path + File.separator) -> {
+                            val parent = target.parentFile?.canonicalFile
+                            if (parent != null && parent.path.startsWith(rootCanon.path + File.separator)) parent else null
+                        }
+                        else -> null
+                    }
+                    if (projectDir == null || !projectDir.exists() || !projectDir.isDirectory) {
+                        writeResponse(out, "404 Not Found", "text/plain; charset=utf-8", "Not found".toByteArray())
+                        return
+                    }
+                    val safeSlug = projectDir.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "game" }
+                    writeZipResponse(out, projectDir, "$safeSlug.zip")
+                    return
+                }
+
                 if (target.isDirectory) {
                     target = File(target, "index.html").canonicalFile
                 }
 
-                val out = sock.getOutputStream()
                 if (!target.path.startsWith(rootCanon.path) || !target.exists() || !target.isFile) {
                     writeResponse(out, "404 Not Found", "text/plain; charset=utf-8", "Not found".toByteArray())
                     return
@@ -91,6 +111,38 @@ class LocalWebServer(private val rootDir: File) {
                 val downloadName = if (isDownload) "${target.parentFile?.name ?: "game"}.html" else null
                 writeResponse(out, "200 OK", mime, bytes, downloadName)
             }
+        }
+    }
+
+    private fun writeZipResponse(
+        out: OutputStream,
+        projectDir: File,
+        downloadFileName: String
+    ) {
+        val tempZip = File.createTempFile("jarvis_game_", ".zip")
+        try {
+            writeDirectoryToZip(projectDir, tempZip)
+            val totalLen = tempZip.length()
+            val headers = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: application/zip\r\n")
+                append("Content-Length: ").append(totalLen).append("\r\n")
+                append("Content-Disposition: attachment; filename=\"").append(downloadFileName).append("\"\r\n")
+                append("Cache-Control: no-store\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(headers.toByteArray(Charsets.US_ASCII))
+            tempZip.inputStream().buffered().use { input ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                }
+            }
+            out.flush()
+        } finally {
+            runCatching { tempZip.delete() }
         }
     }
 
@@ -116,14 +168,23 @@ class LocalWebServer(private val rootDir: File) {
         out.flush()
     }
 
-    private fun guessMime(fileName: String): String {
+    internal fun guessMime(fileName: String): String {
         return when (fileName.substringAfterLast('.', "").lowercase()) {
             "html", "htm" -> "text/html; charset=utf-8"
             "css" -> "text/css; charset=utf-8"
-            "js" -> "application/javascript; charset=utf-8"
+            "js", "mjs" -> "application/javascript; charset=utf-8"
             "json" -> "application/json; charset=utf-8"
             "svg" -> "image/svg+xml"
             "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "mp3" -> "audio/mpeg"
+            "ogg" -> "audio/ogg"
+            "wav" -> "audio/wav"
+            "glb" -> "model/gltf-binary"
+            "gltf" -> "model/gltf+json"
+            "wasm" -> "application/wasm"
+            "bin" -> "application/octet-stream"
             else -> "application/octet-stream"
         }
     }
@@ -135,5 +196,28 @@ class LocalWebServer(private val rootDir: File) {
         serverSocket = null
         runCatching { pool?.shutdownNow() }
         pool = null
+    }
+
+    companion object {
+        fun writeDirectoryToZip(projectDir: File, outputZipFile: File) {
+            val baseCanon = projectDir.canonicalFile
+            val basePrefix = baseCanon.path + File.separator
+            java.util.zip.ZipOutputStream(outputZipFile.outputStream().buffered()).use { zos ->
+                baseCanon.walkTopDown()
+                    .filter { it.isFile }
+                    .forEach { file ->
+                        val canon = file.canonicalFile
+                        if (!canon.path.startsWith(basePrefix)) return@forEach
+                        val entryName = canon.path.removePrefix(basePrefix).replace(File.separatorChar, '/')
+                        if (entryName.isBlank() || entryName.startsWith("../") || entryName.contains("/../")) return@forEach
+                        val entry = java.util.zip.ZipEntry(entryName)
+                        zos.putNextEntry(entry)
+                        canon.inputStream().buffered().use { input ->
+                            input.copyTo(zos, bufferSize = 16 * 1024)
+                        }
+                        zos.closeEntry()
+                    }
+            }
+        }
     }
 }

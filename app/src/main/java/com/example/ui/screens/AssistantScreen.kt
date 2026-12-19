@@ -76,6 +76,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.agent.BigGameBuildStatus
+import com.example.agent.BuiltWebProject
+import com.example.agent.GameProjectExtras
 import com.example.agent.LearningPermissionGate
 import com.example.agent.LearningPermissionStep
 import com.example.data.local.ChatMessageEntity
@@ -84,6 +87,7 @@ import com.example.ui.MediaActionMode
 import com.example.ui.components.AttachmentPickerSheet
 import com.example.ui.components.ChatAttachmentPreviewBar
 import com.example.ui.components.ChatMediaAttachmentCard
+import com.example.ui.components.GameActionButtonsRow
 import com.example.ui.components.JarvisHudOrb
 import com.example.ui.components.MicRationaleDialog
 import com.example.ui.theme.JarvisCyan
@@ -132,6 +136,12 @@ fun AssistantScreen(
     learningPermissionStep: LearningPermissionStep = LearningPermissionStep.NONE,
     onRespondLearningPermission: (approved: Boolean, fromScreenTap: Boolean) -> Unit = { _, _ -> },
     waitingForMoreSpeech: Boolean = false,
+    builtProjects: List<BuiltWebProject> = emptyList(),
+    gameExtrasMap: Map<String, GameProjectExtras> = emptyMap(),
+    bigGameBuildStatus: BigGameBuildStatus = BigGameBuildStatus(),
+    onPlayBuiltGame: (BuiltWebProject) -> Unit = {},
+    onDownloadBuiltGame: (String) -> Unit = {},
+    onBuildOrInstallGameApk: (BuiltWebProject) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -562,7 +572,12 @@ fun AssistantScreen(
                                 onCopyCode = { code ->
                                     clipboard.setText(AnnotatedString(code))
                                     onShowMessage("কোটলিন কোড কপি হয়েছে।")
-                                }
+                                },
+                                builtProjects = builtProjects,
+                                gameExtrasMap = gameExtrasMap,
+                                onPlayBuiltGame = onPlayBuiltGame,
+                                onDownloadBuiltGame = onDownloadBuiltGame,
+                                onBuildOrInstallGameApk = onBuildOrInstallGameApk
                             )
                         }
 
@@ -729,6 +744,30 @@ fun AssistantScreen(
                                 Text(actionLabel)
                             }
                         }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = bigGameBuildStatus.isActive && bigGameBuildStatus.message.isNotBlank()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .testTag("assistant_big_game_progress")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = bigGameBuildStatus.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
                     }
                 }
             }
@@ -953,7 +992,12 @@ private fun ChatMessageBubble(
     onSaveMedia: (ChatMessageEntity) -> Unit,
     onShareMedia: (ChatMessageEntity) -> Unit,
     onOpenMedia: (ChatMessageEntity) -> Unit,
-    onCopyCode: (String) -> Unit
+    onCopyCode: (String) -> Unit,
+    builtProjects: List<BuiltWebProject> = emptyList(),
+    gameExtrasMap: Map<String, GameProjectExtras> = emptyMap(),
+    onPlayBuiltGame: (BuiltWebProject) -> Unit = {},
+    onDownloadBuiltGame: (String) -> Unit = {},
+    onBuildOrInstallGameApk: (BuiltWebProject) -> Unit = {}
 ) {
     val isUser = message.role == "user"
     val formattedTime = remember(message.timestamp) { formatChatTimestamp(message.timestamp) }
@@ -1058,7 +1102,21 @@ private fun ChatMessageBubble(
                 val detectedUrl = remember(message.text) {
                     Regex("https?://[^\\s\\)\\]]+").find(message.text)?.value
                 }
-                if (!isUser && detectedUrl != null) {
+                val matchedGame = remember(message.text, builtProjects) {
+                    builtProjects.firstOrNull { proj ->
+                        message.text.contains(proj.url) || message.text.contains("/${proj.slug}/")
+                    }
+                }
+                if (!isUser && matchedGame != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    GameActionButtonsRow(
+                        project = matchedGame,
+                        extras = gameExtrasMap[matchedGame.slug],
+                        onPlay = { onPlayBuiltGame(matchedGame) },
+                        onDownload = onDownloadBuiltGame,
+                        onBuildOrInstallApk = { onBuildOrInstallGameApk(matchedGame) }
+                    )
+                } else if (!isUser && detectedUrl != null) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(
                         onClick = { onOpenLink(detectedUrl) },
