@@ -1920,7 +1920,7 @@ class SelfMaintenanceEngine(
         val removalWords = listOf(
             "remove", "delete", "মুছ", "রিমুভ", "ডিলিট", "সরাও", "সরাই", "সরিয়ে", "বাদ দাও", "বাদ দিয়ে"
         )
-        val isRemovalRequest = removalWords.any { requestPrompt.lowercase().contains(it) }
+        val isRemovalRequest = removalWords.any { requestPrompt.lowercase().contains(it) } && extractAddedExecutableLines(preEditFile.content, reReadFile.content).isEmpty()
         val normalizedReRead = normalizeWhitespaceLines(reReadFile.content)
         if (isRemovalRequest) {
             if (appliedEdits.isEmpty()) {
