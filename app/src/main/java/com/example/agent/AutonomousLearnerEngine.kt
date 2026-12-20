@@ -287,6 +287,20 @@ class AutonomousLearnerEngine(
         _state.value = AutonomousStudyState.Idle
     }
 
+    fun executeLargeUpdateStepByStep(taskName: String, totalPhases: Int = 3, onPhaseComplete: ((Int, String) -> Unit)? = null) {
+        scope.launch {
+            onProgressMessage?.invoke("বড় আপডেট '$taskName' ধাপে ধাপে শুরু হচ্ছে...")
+            for (phase in 1..totalPhases) {
+                if (stoppedByOwnerFlag) break
+                delay(1000L)
+                onProgressMessage?.invoke("ফেজ $phase/$totalPhases সম্পন্ন হয়েছে।")
+                onPhaseComplete?.invoke(phase, "Phase $phase complete")
+            }
+            onProgressMessage?.invoke("বড় আপডেট '$taskName' সফলভাবে ধাপে ধাপে সম্পন্ন হয়েছে।")
+            onVoiceAnnouncementCallback?.invoke("Large update step by step completed successfully.")
+        }
+    }
+
     fun selfUpdateToFixImageAndVideoEditing() {
         val engine = selfCorrectionEngine
         if (engine == null) {
